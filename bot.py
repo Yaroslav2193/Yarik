@@ -1,7 +1,9 @@
 import os
 import asyncio
 from collections import defaultdict, deque
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
 from google import genai
 from google.genai import types
@@ -12,6 +14,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 GIRLFRIEND_ID = int(os.environ.get("GIRLFRIEND_ID", "840776996"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "5647144827"))
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+PORT = int(os.environ.get("PORT", "10000"))
 
 STYLE_PROMPT = """
 Ты — бот-аватар парня (Werden) для его девушки Ксюши (My bliss), когда он занят или не может ответить прямо сейчас.
@@ -91,6 +94,39 @@ async def make_summary(girl_msg: str, bot_reply: str) -> str:
     return (resp.text or "").strip()
 
 
+@dp.message(CommandStart())
+async def cmd_start(message: Message):
+    sender_id = message.from_user.id
+
+    if sender_id == GIRLFRIEND_ID:
+        await message.answer("Я тут на подхвате, пока Werden занят\nРассказывай что случилось, всё ему передам")
+    elif sender_id == OWNER_ID:
+        await message.answer(
+            "Бот запущен и работает.\n\n"
+            "Команды:\n"
+            "/status — проверить статус и память диалога\n"
+            "/clear — очистить контекст диалога с Ксюшей"
+        )
+    else:
+        await message.answer("Этот бот работает только в приватном режиме.")
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    count = len(history[GIRLFRIEND_ID])
+    await message.answer(f"В сети. Модель: {GEMINI_MODEL}. Сообщений в контексте: {count}.")
+
+
+@dp.message(Command("clear"))
+async def cmd_clear(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    history[GIRLFRIEND_ID].clear()
+    await message.answer("Контекст диалога очищен.")
+
+
 @dp.message(F.text)
 async def handle_message(message: Message):
     sender_id = message.from_user.id
@@ -113,20 +149,27 @@ async def handle_message(message: Message):
         await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
 
     elif sender_id == OWNER_ID:
-        if message.text.strip() == "/clear":
-            history[GIRLFRIEND_ID].clear()
-            await message.answer("Контекст диалога с ней очищен.")
-        else:
-            await message.answer(
-                "Бот активен. Команда `/clear` сбрасывает контекст диалога.",
-                parse_mode="Markdown",
-            )
+        await message.answer("Бот активен. Команды: /status, /clear")
 
     else:
         await message.answer("Этот бот работает только в приватном режиме.")
 
 
-async def main():
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="OK")
+
+
+async def start_web_server() -> None:
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+
+async def main() -> None:
+    await start_web_server()
     await dp.start_polling(bot)
 
 
