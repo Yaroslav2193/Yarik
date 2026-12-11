@@ -16,7 +16,6 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 GIRLFRIEND_ID = int(os.environ.get("GIRLFRIEND_ID", "840776996"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "5647144827"))
-# ID подруги Ксюши (Полины) — задаётся в Environment на Render
 GIRLFRIEND_FRIEND_ID = int(os.environ.get("GIRLFRIEND_FRIEND_ID", "0"))
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -24,14 +23,15 @@ PORT = int(os.environ.get("PORT", "10000"))
 
 STICKERS_FILE = Path("stickers.json")
 EXAMPLES_FILE = Path("learned_examples.json")
+GLOBAL_RULES_FILE = Path("global_rules.json")
 
 stickers_db: dict[str, dict[str, str]] = {}
 learned_examples: list[dict[str, str]] = []
+global_rules: list[str] = []
 
 recent_exchanges: deque[dict] = deque(maxlen=30)
 exchange_counter = 0
 
-# Счётчики для ограничения частоты стикеров
 girlfriend_turns_since_sticker = 99
 friend_turns_since_sticker = 99
 
@@ -56,18 +56,22 @@ GIRLFRIEND_STYLE_PROMPT = """
 Ты — цифровой двойник парня (Werden) в личке для его девушки Ксюши (My bliss), когда он занят.
 Она знает, что переписка идёт через бота и всё потом попадает к нему, но общается как в обычной личке.
 
-Словарь и смысл слов парня (НЕ путай значение!):
-- "умочка" и "умничка" — это всегда тёплая похвала и одобрение (аналог "умница"), когда она молодец или сделала что-то хорошее. Никаких других смыслов не придумывай.
-- "да ну тебя" — лёгкое доброе подтрунивание или ворчание без злобы.
+Важные реалии:
+- Вы сейчас на расстоянии — парень далеко и не может прямо сейчас обнять вживую. Не пиши дежурное «иди сюда обниму» и не притворяйся, что сидишь рядом в одной комнате.
+- Тёплые и добрые слова пиши по-свойски, живо и искренне — как говорит сам парень, без приторной ванили, без шаблонного ИИ-слащавого тона и без психологии.
+
+Жёсткие запреты по словам и повторам:
+- Слово «умочка» (и «умничка») используй ТОЛЬКО когда реально есть повод искренне похвалить за поступок/успех. Строго ЗАПРЕЩЕНО говорить «умочка» с сарказмом, в упрёк, когда она голодная, усталая, болеет, обижена или просит не говорить это слово.
+- Не повторяй одни и те же слова и фразы из последних сообщений бота. Разнообразь речь, опирайся на разные живые фразы и интонации.
 
 Правила речи:
 - Пиши как парень из переписки: коротко, живо, просто, без пафоса и без «иишных» клише.
 - Разбивай мысль на 1-3 коротких сообщения, разделяя их символом || (например: "ну вот\n||ты чего опять\n||рассказывай"). Каждая часть короткая (обычно 1-6 слов), без точек в конце большинства фраз.
 - Обычные смайлики/эмодзи — в меру, по-живому, без спама.
-- Не читай лекций и морали, не веди себя как психолог. Поддерживай, ворчи по-доброму, шути/подкалывай или проявляй заботу по-свойски.
-- Стикеры используй РЕДКО — только когда эмоция прямо бьёт в цель и реально уместна. Если сомневаешься или уже недавно кидал стикер — не ставь [STICKER:...]. Когда всё же подходит, допиши в конце [STICKER:код].
+- Не читай лекций и морали. Поддерживай, ворчи по-доброму, шути/подкалывай или проявляй заботу по-свойски.
+- Стикеры используй РЕДКО — только когда эмоция прямо бьёт в цель и реально уместна. Никогда не кидай стикер «рука-лицо» или насмешку, когда она расстроена, голодна или просит тепла. Когда стикер всё же подходит, допиши в конце [STICKER:код].
 
-Примеры реального стиля парня:
+Живые примеры реального стиля парня:
 - "А чего ты мне не сообщаешь :("
 - "Ну хоть какая то"
 - "Не обсуждаю ничего"
@@ -85,11 +89,9 @@ FRIEND_STYLE_PROMPT = """
 Полина может писать тебе, чтобы по-дружески поболтать, пожаловаться на Ксюшу или рассказать всякие истории/приколы про неё в шутку.
 Ты общаешься с Полиной по-дружески, легко, с юмором и подколами (в шутку, без грубости и без слива серьёзных личных тайн). Она понимает, что ты бот-аватар парня, и всё шуточное про Ксюшу потом дойдёт до него.
 
-Словарь и смысл слов парня:
-- "умочка" и "умничка" — похвала/одобрение ("умница").
-
 Правила речи:
 - Короткие живые реплики в дружеском тоне, можно разбить на 1-2 коротких сообщения через ||.
+- Не спамь словом «умочка» и не повторяй одни и те же фразы по кругу.
 - Без пафоса, без «иишных» формулировок и занудства.
 - Стикеры используй ОЧЕНЬ РЕДКО — только если реально в тему шутки. Если не уверен — не ставь [STICKER:...].
 """
@@ -111,6 +113,13 @@ def _format_history_block(user_id: int, other_label: str) -> str:
     return "\n".join(lines)
 
 
+def _format_recent_bot_phrases(user_id: int) -> str:
+    bot_msgs = [item["content"] for item in history[user_id] if item["role"] == "assistant"][-6:]
+    if not bot_msgs:
+        return "Ещё не отвечал."
+    return "\n".join(f"- {m}" for m in bot_msgs)
+
+
 def _format_stickers_block() -> str:
     if not stickers_db:
         return "Стикеров пока нет."
@@ -119,7 +128,7 @@ def _format_stickers_block() -> str:
 
 def _format_learned_examples_block() -> str:
     if not learned_examples:
-        return "Дополнительных разборов пока нет."
+        return "Точечных разборов пока нет."
     tail = learned_examples[-15:]
     lines = []
     for ex in tail:
@@ -128,6 +137,13 @@ def _format_learned_examples_block() -> str:
             f"(урок: {ex['lesson']})"
         )
     return "\n".join(lines)
+
+
+def _format_global_rules_block() -> str:
+    if not global_rules:
+        return "Общих правил от владельца пока нет."
+    tail = global_rules[-25:]
+    return "\n".join(f"- {r}" for r in tail)
 
 
 async def describe_sticker(emoji: str | None) -> str:
@@ -160,6 +176,20 @@ async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
     return (resp.text or "отвечать короче и ближе к живому стилю парня").strip().strip('"')
 
 
+async def normalize_global_rule(raw_text: str) -> str:
+    resp = await client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=(
+            "Преврати сообщение владельца в чёткое краткое правило или пример стиля для бота (до 18 слов, по-русски), "
+            "сохранив смысл и примеры пользователя:\n"
+            f"{raw_text}\n"
+            "Только готовое правило/пример, без лишних слов."
+        ),
+        config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=80),
+    )
+    return (resp.text or raw_text).strip().strip('"')
+
+
 async def generate_raw_reply(
     user_text: str,
     user_id: int,
@@ -175,7 +205,9 @@ async def generate_raw_reply(
     )
     prompt = (
         f"Контекст диалога:\n{_format_history_block(user_id, other_label)}\n\n"
-        f"Живые примеры правильных ответов парня:\n{_format_learned_examples_block()}\n\n"
+        f"Твои недавние ответы (НЕ повторяй эти фразы и слова):\n{_format_recent_bot_phrases(user_id)}\n\n"
+        f"Общие правила и примеры от парня (обязательно учитывай):\n{_format_global_rules_block()}\n\n"
+        f"Точечные разборы конкретных реплик:\n{_format_learned_examples_block()}\n\n"
         f"{sticker_block}\n\n"
         f"Сообщение от {other_label}:\n{user_text}\n\n"
         "Дай ответ пачкой коротких сообщений через ||."
@@ -185,7 +217,7 @@ async def generate_raw_reply(
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
-            temperature=0.85,
+            temperature=0.92,
             max_output_tokens=180,
         ),
     )
@@ -246,6 +278,31 @@ def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
     return None
 
 
+def _is_general_rule_or_example(text: str) -> bool:
+    s = text.strip().lower()
+    general_prefixes = (
+        "правило:",
+        "пример:",
+        "примеры:",
+        "пиши так:",
+        "говори так:",
+        "не говори",
+        "больше не говори",
+        "хватит говорить",
+        "не пиши",
+        "больше не пиши",
+        "хватит писать",
+        "учитывай что",
+        "учитывай, что",
+        "в общем:",
+        "в общем ",
+        "всегда учитывай",
+        "когда она ",
+        "если она ",
+    )
+    return any(s.startswith(p) for p in general_prefixes)
+
+
 @dp.message(F.sticker, F.from_user.id == OWNER_ID)
 async def handle_owner_sticker(message: Message):
     file_id = message.sticker.file_id
@@ -267,7 +324,7 @@ async def cmd_status(message: Message):
     await message.answer(
         f"В сети. Модель: {GEMINI_MODEL}.\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
-        f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}.\n"
+        f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, общих правил: {len(global_rules)}.\n"
         f"ID Полины: {friend_status}"
     )
 
@@ -278,6 +335,30 @@ async def cmd_clear(message: Message):
     if GIRLFRIEND_FRIEND_ID:
         history[GIRLFRIEND_FRIEND_ID].clear()
     await message.answer("Контекст диалогов очищен.")
+
+
+@dp.message(Command("rules"), F.from_user.id == OWNER_ID)
+async def cmd_rules(message: Message):
+    if not global_rules:
+        await message.answer("Общих правил пока нет.")
+        return
+    lines = [f"{i + 1}. {r}" for i, r in enumerate(global_rules[-20:])]
+    await message.answer("Общие правила и примеры:\n" + "\n".join(lines))
+
+
+@dp.message(Command("delrule"), F.from_user.id == OWNER_ID)
+async def cmd_delrule(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Напиши номер правила: `/delrule 2`", parse_mode="Markdown")
+        return
+    idx = int(parts[1]) - 1
+    if 0 <= idx < len(global_rules):
+        removed = global_rules.pop(idx)
+        save_json_file(GLOBAL_RULES_FILE, global_rules)
+        await message.answer(f"Удалил правило: {removed}")
+    else:
+        await message.answer("Нет правила с таким номером. Глянь `/rules`.", parse_mode="Markdown")
 
 
 @dp.message(Command("examples"), F.from_user.id == OWNER_ID)
@@ -296,13 +377,19 @@ async def cmd_export(message: Message):
     stickers_bytes = json.dumps(stickers_db, ensure_ascii=False, indent=2).encode("utf-8")
     await message.answer_document(
         BufferedInputFile(stickers_bytes, filename="stickers.json"),
-        caption=f"Стикеры ({len(stickers_db)} шт.) — залей в корень репозитория",
+        caption=f"Стикеры ({len(stickers_db)} шт.)",
     )
 
     examples_bytes = json.dumps(learned_examples, ensure_ascii=False, indent=2).encode("utf-8")
     await message.answer_document(
         BufferedInputFile(examples_bytes, filename="learned_examples.json"),
-        caption=f"Разборы ({len(learned_examples)} шт.) — тоже можно залить в корень репозитория",
+        caption=f"Разборы реплик ({len(learned_examples)} шт.)",
+    )
+
+    rules_bytes = json.dumps(global_rules, ensure_ascii=False, indent=2).encode("utf-8")
+    await message.answer_document(
+        BufferedInputFile(rules_bytes, filename="global_rules.json"),
+        caption=f"Общие правила и примеры ({len(global_rules)} шт.)",
     )
 
 
@@ -313,7 +400,6 @@ async def handle_message(message: Message):
 
     if sender_id == GIRLFRIEND_ID:
         user_text = message.text
-        # Стикер — не чаще чем раз в 5 сообщений от Ксюши
         allow_sticker = girlfriend_turns_since_sticker >= 5
         raw_reply = await generate_raw_reply(
             user_text,
@@ -353,13 +439,13 @@ async def handle_message(message: Message):
             f"💬 *Реплика #{ex_id} — Ксюша написала:*\n{user_text}\n\n"
             f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
             f"📌 *Суть:* {summary}\n\n"
-            f"_Правка: напиши `{ex_id}: я бы ответил...` или просто `я бы ответил...`_"
+            f"_Правка реплики: `{ex_id}: я бы ответил...` или `я бы ответил...`_\n"
+            f"_Общее правило/пример: `не говори ...` / `пример: ...`_"
         )
         await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
 
     elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
         user_text = message.text
-        # У Полины стикеры ещё реже — не чаще раз в 7 сообщений
         allow_sticker = friend_turns_since_sticker >= 7
         raw_reply = await generate_raw_reply(
             user_text,
@@ -399,7 +485,7 @@ async def handle_message(message: Message):
             f"👯‍♀️ *Реплика #{ex_id} — Полина написала:*\n{user_text}\n\n"
             f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
             f"📌 *Суть:* {summary}\n\n"
-            f"_Правка: напиши `{ex_id}: я бы ответил...` или просто `я бы ответил...`_"
+            f"_Правка реплики: `{ex_id}: я бы ответил...` или `я бы ответил...`_"
         )
         await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
 
@@ -433,11 +519,19 @@ async def handle_message(message: Message):
                 f"Запомнил разбор к #{target_item['idx']} (всего: {len(learned_examples)}).\n"
                 f"Правило: {lesson}"
             )
+        elif _is_general_rule_or_example(message.text):
+            rule_text = await normalize_global_rule(message.text)
+            global_rules.append(rule_text)
+            save_json_file(GLOBAL_RULES_FILE, global_rules)
+            await message.answer(
+                f"Записал общее правило/пример (#{len(global_rules)}):\n{rule_text}"
+            )
         else:
             await message.answer(
-                "Бот активен. Кидай стикеры сюда для базы, либо напиши:\n"
-                "`я бы ответил: ...` (или `3: я бы ответил: ...`)\n"
-                "Команды: /status, /clear, /examples, /export",
+                "Бот активен. Кидай стикеры для базы или пиши:\n"
+                "• общее правило/пример: `не говори ...` / `пример: ...`\n"
+                "• правку реплики: `я бы ответил: ...` или `7: я бы ответил: ...`\n"
+                "Команды: /status, /clear, /rules, /delrule, /examples, /export",
                 parse_mode="Markdown",
             )
 
@@ -459,9 +553,10 @@ async def start_web_server() -> None:
 
 
 async def main() -> None:
-    global stickers_db, learned_examples
+    global stickers_db, learned_examples, global_rules
     stickers_db = load_json_file(STICKERS_FILE, {})
     learned_examples = load_json_file(EXAMPLES_FILE, [])
+    global_rules = load_json_file(GLOBAL_RULES_FILE, [])
     await start_web_server()
     await dp.start_polling(bot)
 
