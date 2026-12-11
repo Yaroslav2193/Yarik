@@ -35,6 +35,13 @@ GITHUB_REPO = os.environ.get("GITHUB_REPO", "Yaroslav2193/Yarik").strip()
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
 GITHUB_SYNC_DELAY = float(os.environ.get("GITHUB_SYNC_DELAY", "60"))
 
+SELF_PING_URL = (
+    os.environ.get("SELF_PING_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or ""
+).strip().rstrip("/")
+KEEPALIVE_INTERVAL = int(os.environ.get("KEEPALIVE_INTERVAL", "600"))
+
 MSK_TZ = timezone(timedelta(hours=3))
 AUTO_PING_SILENCE_SECONDS = int(os.environ.get("AUTO_PING_SILENCE_HOURS", "4")) * 3600
 AUTO_PING_START_HOUR = int(os.environ.get("AUTO_PING_START_HOUR", "10"))
@@ -232,6 +239,23 @@ async def background_github_sync_loop() -> None:
             break
         except Exception as e:
             print(f"GitHub sync loop error: {e}")
+
+
+async def background_keepalive_loop() -> None:
+    if not SELF_PING_URL:
+        return
+    ping_target = f"{SELF_PING_URL}/"
+    while True:
+        try:
+            await asyncio.sleep(KEEPALIVE_INTERVAL)
+            async with ClientSession() as session:
+                async with session.get(ping_target, timeout=15) as resp:
+                    if resp.status != 200:
+                        print(f"Keepalive status: {resp.status}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Keepalive error: {e}")
 
 
 def _extract_python_code(text: str) -> str:
@@ -875,11 +899,13 @@ async def cmd_status(message: Message):
     ping_state = "ВКЛ" if auto_ping_enabled else "ВЫКЛ"
     hours_sil = AUTO_PING_SILENCE_SECONDS // 3600
     now_str = msk_now().strftime("%H:%M МСК")
+    keepalive_state = f"ВКЛ ({KEEPALIVE_INTERVAL // 60} мин)" if SELF_PING_URL else "ВЫКЛ (нет URL)"
     await message.answer(
         f"В сети ({now_str}). Модель: {GEMINI_MODEL}.\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
         f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, общих правил: {len(global_rules)}.\n"
         f"Авто-пинг: {ping_state} ({hours_sil} ч, {AUTO_PING_START_HOUR:02d}:00–{AUTO_PING_END_HOUR:02d}:00 МСК)\n"
+        f"Keepalive: {keepalive_state}\n"
         f"ID Полины: {friend_status}\n"
         f"GitHub: {gh_status} | Ожидают пуша: {pending}",
         reply_markup=get_owner_keyboard(),
@@ -1463,12 +1489,14 @@ async def main() -> None:
     polling_task = asyncio.create_task(run_polling_with_retry())
     sync_task = asyncio.create_task(background_github_sync_loop())
     proactive_task = asyncio.create_task(background_proactive_loop())
+    keepalive_task = asyncio.create_task(background_keepalive_loop())
 
     await stop_event.wait()
     polling_task.cancel()
     sync_task.cancel()
     proactive_task.cancel()
-    await asyncio.gather(polling_task, sync_task, proactive_task, return_exceptions=True)
+    keepalive_task.cancel()
+    await asyncio.gather(polling_task, sync_task, proactive_task, keepalive_task, return_exceptions=True)
     await sync_dirty_files_to_github(force=True)
     await bot.session.close()
     await runner.cleanup()
