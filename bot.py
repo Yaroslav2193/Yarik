@@ -79,6 +79,9 @@ sync_lock = asyncio.Lock()
 awaiting_bot_code: bool = False
 pending_bot_code: str | None = None
 
+# Режим прямого входа в чат от лица бота: None | "girlfriend" | "friend"
+active_impersonate_target: str | None = None
+
 BTN_STATUS = "📊 Статус"
 BTN_RULES = "📜 Правила"
 BTN_STICKERS = "🎭 Стикеры"
@@ -91,8 +94,20 @@ BTN_AUTOPING = "🔔 Авто-пинг"
 BTN_CONFIRM_BOT = "✅ Залить bot.py"
 BTN_CANCEL_BOT = "❌ Отмена"
 
+BTN_CHAT_GIRLFRIEND = "💬 Диалог с Ксюшей"
+BTN_CHAT_FRIEND = "👯‍♀️ Диалог с Полиной"
+BTN_SHOW_HISTORY = "👁 Показать историю и медиа"
+BTN_EXIT_CHAT = "⬅️ Выйти из диалога"
 
-def get_owner_keyboard(confirm_mode: bool = False) -> ReplyKeyboardMarkup:
+
+def get_owner_keyboard(confirm_mode: bool = False, chat_mode: bool = False) -> ReplyKeyboardMarkup:
+    if chat_mode:
+        return ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text=BTN_SHOW_HISTORY), KeyboardButton(text=BTN_EXIT_CHAT)],
+            ],
+            resize_keyboard=True,
+        )
     if confirm_mode:
         return ReplyKeyboardMarkup(
             keyboard=[
@@ -102,6 +117,7 @@ def get_owner_keyboard(confirm_mode: bool = False) -> ReplyKeyboardMarkup:
         )
     return ReplyKeyboardMarkup(
         keyboard=[
+            [KeyboardButton(text=BTN_CHAT_GIRLFRIEND), KeyboardButton(text=BTN_CHAT_FRIEND)],
             [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_AUTOPING)],
             [KeyboardButton(text=BTN_RULES), KeyboardButton(text=BTN_STICKERS)],
             [KeyboardButton(text=BTN_EXAMPLES), KeyboardButton(text=BTN_SYNC)],
@@ -110,6 +126,16 @@ def get_owner_keyboard(confirm_mode: bool = False) -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def _resolve_target(target_kind: str | None) -> tuple[int, str, str] | None:
+    if target_kind == "girlfriend":
+        return GIRLFRIEND_ID, "Ксюша", GIRLFRIEND_STYLE_PROMPT
+    if target_kind == "friend":
+        if not GIRLFRIEND_FRIEND_ID:
+            return None
+        return GIRLFRIEND_FRIEND_ID, "Полина", FRIEND_STYLE_PROMPT
+    return None
 
 
 def msk_now() -> datetime:
@@ -343,7 +369,8 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-history: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=14))
+# Каждый элемент истории: {"role": "user"|"assistant", "content": str, "media": dict | None}
+history: dict[int, deque[dict]] = defaultdict(lambda: deque(maxlen=25))
 owner_chat_history: deque[dict[str, str]] = deque(maxlen=16)
 
 
@@ -400,6 +427,51 @@ def _format_global_rules_block() -> str:
     return "\n".join(f"- {r}" for r in tail)
 
 
+async def _send_history_and_media_to_owner(target_id: int, label: str) -> None:
+    items = list(history[target_id])
+    if not items:
+        await bot.send_message(
+            chat_id=OWNER_ID,
+            text=f"История с {label} пока пуста.",
+            reply_markup=get_owner_keyboard(chat_mode=True),
+        )
+        return
+
+    lines = [f"📜 Последние сообщения с {label} ({len(items)}):"]
+    for it in items[-15:]:
+        who = label if it["role"] == "user" else "Бот"
+        lines.append(f"• {who}: {it['content']}")
+
+    await bot.send_message(
+        chat_id=OWNER_ID,
+        text="\n".join(lines)[:4000],
+        reply_markup=get_owner_keyboard(chat_mode=True),
+    )
+
+    media_items = [it for it in items if it.get("media")][-8:]
+    for it in media_items:
+        m = it["media"]
+        m_type = m.get("type")
+        f_id = m.get("file_id")
+        cap = f"{label}: {it['content']}"[:1020]
+        if not f_id:
+            continue
+        try:
+            if m_type == "photo":
+                await bot.send_photo(chat_id=OWNER_ID, photo=f_id, caption=cap)
+            elif m_type == "video":
+                await bot.send_video(chat_id=OWNER_ID, video=f_id, caption=cap)
+            elif m_type == "voice":
+                await bot.send_voice(chat_id=OWNER_ID, voice=f_id, caption=cap)
+            elif m_type == "document":
+                await bot.send_document(chat_id=OWNER_ID, document=f_id, caption=cap)
+            elif m_type == "sticker":
+                await bot.send_sticker(chat_id=OWNER_ID, sticker=f_id)
+                await bot.send_message(chat_id=OWNER_ID, text=f"🎭 {cap}")
+        except Exception as e:
+            await bot.send_message(chat_id=OWNER_ID, text=f"Не удалось показать медиа ({m_type}): {e}")
+
+
 async def _download_telegram_file(file_id: str, max_bytes: int = MAX_MEDIA_BYTES) -> tuple[bytes | None, str | None]:
     file_info = await bot.get_file(file_id)
     if file_info.file_size and file_info.file_size > max_bytes:
@@ -432,7 +504,7 @@ async def _notify_owner_sent_sticker(label: str, ex_id: int, sticker_key: str, s
         await bot.send_message(
             chat_id=OWNER_ID,
             text=f"🎭 Бот отправил стикер для {label} (#{ex_id}): [{sticker_key}] — {sticker_tag}",
-            reply_markup=get_owner_keyboard(),
+            reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
         )
     except Exception as e:
         print(f"Notify owner sent sticker error: {e}")
@@ -552,7 +624,10 @@ async def generate_raw_reply(
     media_mime: str | None = None,
 ) -> str:
     sticker_block = (
-        f"Доступные стикеры (используй редко, только если прямо в тему):\n{_format_stickers_block()}"
+        "Стикеры используй ОЧЕНЬ РЕДКО (примерно в 1 из 5-6 случаев) и ТОЛЬКО если смысл и настроение "
+        "реплики на 100% совпадают с тегом стикера. Если есть хоть малейшее сомнение или разговор "
+        "спокойный/серьёзный/неловкий — НЕ пиши тег [STICKER:...].\n"
+        f"Доступные стикеры:\n{_format_stickers_block()}"
         if allow_sticker and stickers_db
         else "Сейчас стикеры не отправляй — тег [STICKER:...] не пиши."
     )
@@ -636,18 +711,10 @@ def _parse_parts(raw: str, allow_sticker: bool) -> tuple[list[str], str | None]:
 async def send_proactive_message(target_kind: str, reason: str, *, is_auto: bool) -> tuple[bool, str]:
     global exchange_counter
 
-    if target_kind == "girlfriend":
-        target_id = GIRLFRIEND_ID
-        label = "Ксюша"
-        prompt = GIRLFRIEND_STYLE_PROMPT
-    elif target_kind == "friend":
-        if not GIRLFRIEND_FRIEND_ID:
-            return False, "ID Полины не задан."
-        target_id = GIRLFRIEND_FRIEND_ID
-        label = "Полина"
-        prompt = FRIEND_STYLE_PROMPT
-    else:
-        return False, "Неизвестный получатель."
+    resolved = _resolve_target(target_kind)
+    if not resolved:
+        return False, "Получатель не задан или неизвестен."
+    target_id, label, prompt = resolved
 
     raw_msg = await generate_first_message(
         target_id,
@@ -661,7 +728,7 @@ async def send_proactive_message(target_kind: str, reason: str, *, is_auto: bool
         parts = ["привет, как дела" if target_kind == "girlfriend" else "привет, как настрой"]
 
     joined_for_memory = " / ".join(parts)
-    history[target_id].append({"role": "assistant", "content": joined_for_memory})
+    history[target_id].append({"role": "assistant", "content": joined_for_memory, "media": None})
 
     for idx, part in enumerate(parts):
         await bot.send_message(chat_id=target_id, text=part)
@@ -678,7 +745,11 @@ async def send_proactive_message(target_kind: str, reason: str, *, is_auto: bool
         f"{joined_for_memory}\n\n"
         f"Повод: {reason}"
     )
-    await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
+    await bot.send_message(
+        chat_id=OWNER_ID,
+        text=report,
+        reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+    )
     return True, joined_for_memory
 
 
@@ -741,6 +812,7 @@ async def _process_interlocutor_input(
     sticker_cooldown: int,
     prompt_text: str,
     memory_label: str,
+    media_meta: dict | None = None,
     media_bytes: bytes | None = None,
     media_mime: str | None = None,
     forward_media: bool = False,
@@ -766,8 +838,7 @@ async def _process_interlocutor_input(
         parts = ["тут я" if sender_id == GIRLFRIEND_ID else "давай колись, что там"]
 
     joined_for_memory = " / ".join(parts)
-    history[sender_id].append({"role": "user", "content": memory_label})
-    history[sender_id].append({"role": "assistant", "content": joined_for_memory})
+    history[sender_id].append({"role": "user", "content": memory_label, "media": media_meta})
 
     for idx, part in enumerate(parts):
         await message.answer(part)
@@ -776,6 +847,7 @@ async def _process_interlocutor_input(
 
     sticker_note = ""
     sent_sticker_info: tuple[str, str, str] | None = None
+    bot_msg_media: dict | None = None
     if sticker_key and sticker_key in stickers_db:
         sticker_file_id = stickers_db[sticker_key]["file_id"]
         sticker_tag = stickers_db[sticker_key]["tag"]
@@ -784,8 +856,15 @@ async def _process_interlocutor_input(
         new_turns = 0
         sticker_note = f"\n📎 Стикер: [{sticker_key}] {sticker_tag}"
         sent_sticker_info = (sticker_key, sticker_tag, sticker_file_id)
+        bot_msg_media = {"type": "sticker", "file_id": sticker_file_id}
     else:
         new_turns = turns_since_sticker + 1
+
+    history[sender_id].append({
+        "role": "assistant",
+        "content": f"{joined_for_memory}{sticker_note}",
+        "media": bot_msg_media,
+    })
 
     exchange_counter += 1
     ex_id = exchange_counter
@@ -798,7 +877,11 @@ async def _process_interlocutor_input(
         f"📌 Суть: {summary}\n\n"
         f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
     )
-    await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
+    await bot.send_message(
+        chat_id=OWNER_ID,
+        text=report,
+        reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+    )
 
     if sent_sticker_info:
         await _notify_owner_sent_sticker(label, ex_id, *sent_sticker_info)
@@ -830,8 +913,58 @@ def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
 
 @dp.message(Command("start", "menu"), F.from_user.id == OWNER_ID)
 async def cmd_menu(message: Message):
+    global active_impersonate_target
+    active_impersonate_target = None
     await message.answer(
         "Меню управления ботом подключено. Выбирай нужную кнопку снизу:",
+        reply_markup=get_owner_keyboard(),
+    )
+
+
+@dp.message(F.text == BTN_CHAT_GIRLFRIEND, F.from_user.id == OWNER_ID)
+async def cmd_enter_chat_girlfriend(message: Message):
+    global active_impersonate_target
+    active_impersonate_target = "girlfriend"
+    await message.answer(
+        "Вошёл в диалог с Ксюшей от лица бота. Всё, что напишешь дальше, уйдёт ей напрямую.",
+        reply_markup=get_owner_keyboard(chat_mode=True),
+    )
+    await _send_history_and_media_to_owner(GIRLFRIEND_ID, "Ксюша")
+
+
+@dp.message(F.text == BTN_CHAT_FRIEND, F.from_user.id == OWNER_ID)
+async def cmd_enter_chat_friend(message: Message):
+    global active_impersonate_target
+    if not GIRLFRIEND_FRIEND_ID:
+        await message.answer("ID Полины не задан.", reply_markup=get_owner_keyboard())
+        return
+    active_impersonate_target = "friend"
+    await message.answer(
+        "Вошёл в диалог с Полиной от лица бота. Всё, что напишешь дальше, уйдёт ей напрямую.",
+        reply_markup=get_owner_keyboard(chat_mode=True),
+    )
+    await _send_history_and_media_to_owner(GIRLFRIEND_FRIEND_ID, "Полина")
+
+
+@dp.message(F.text == BTN_SHOW_HISTORY, F.from_user.id == OWNER_ID)
+async def cmd_show_history(message: Message):
+    resolved = _resolve_target(active_impersonate_target)
+    if not resolved:
+        await message.answer(
+            "Сначала зайди в диалог с Ксюшей или Полиной.",
+            reply_markup=get_owner_keyboard(),
+        )
+        return
+    target_id, label, _ = resolved
+    await _send_history_and_media_to_owner(target_id, label)
+
+
+@dp.message(F.text == BTN_EXIT_CHAT, F.from_user.id == OWNER_ID)
+async def cmd_exit_chat(message: Message):
+    global active_impersonate_target
+    active_impersonate_target = None
+    await message.answer(
+        "Вышел из режима прямого диалога. Снова в главном меню.",
         reply_markup=get_owner_keyboard(),
     )
 
@@ -856,7 +989,7 @@ async def handle_owner_sticker(message: Message):
         if v["file_id"] == file_id:
             await message.answer(
                 f"Этот стикер уже сохранён как {k}: {v['tag']}",
-                reply_markup=get_owner_keyboard(),
+                reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
             )
             return
 
@@ -866,7 +999,7 @@ async def handle_owner_sticker(message: Message):
     save_json_file(STICKERS_FILE, stickers_db)
     await message.answer(
         f"Запомнил как {key} -> {tag} (всего: {len(stickers_db)})",
-        reply_markup=get_owner_keyboard(),
+        reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
     )
 
 
@@ -878,7 +1011,7 @@ async def handle_owner_document(message: Message):
     if not fname.endswith(".py"):
         await message.answer(
             "Если хочешь обновить код бота, пришли файл с расширением .py (например, bot.py).",
-            reply_markup=get_owner_keyboard(),
+            reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
         )
         return
 
@@ -1101,17 +1234,17 @@ async def handle_media_message(message: Message):
         badge = "💬"
         sys_prompt = GIRLFRIEND_STYLE_PROMPT
         turns_now = girlfriend_turns_since_sticker
-        cooldown = 5
+        cooldown = 10
     elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
         label = "Полина"
         badge = "👯‍♀️"
         sys_prompt = FRIEND_STYLE_PROMPT
         turns_now = friend_turns_since_sticker
-        cooldown = 7
+        cooldown = 12
     elif sender_id == OWNER_ID:
         await message.answer(
             "Если хочешь обновить код бота — пришли файл `.py`, стикер — запомню как стикер.",
-            reply_markup=get_owner_keyboard(),
+            reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
         )
         return
     else:
@@ -1122,6 +1255,7 @@ async def handle_media_message(message: Message):
 
     if message.photo:
         photo = message.photo[-1]
+        media_meta = {"type": "photo", "file_id": photo.file_id}
         raw_bytes, err = await _download_telegram_file(photo.file_id)
         mem_desc = f"[Фото]{f': {caption}' if caption else ''}"
         if err or raw_bytes is None:
@@ -1138,6 +1272,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 forward_media=True,
                 caption_extra=caption,
             )
@@ -1157,6 +1292,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 media_bytes=raw_bytes,
                 media_mime="image/jpeg",
                 forward_media=True,
@@ -1165,6 +1301,7 @@ async def handle_media_message(message: Message):
 
     elif message.video:
         video = message.video
+        media_meta = {"type": "video", "file_id": video.file_id}
         raw_bytes, err = await _download_telegram_file(video.file_id)
         dur_str = f" {video.duration}с" if video.duration else ""
         mem_desc = f"[Видео{dur_str}]{f': {caption}' if caption else ''}"
@@ -1183,6 +1320,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 forward_media=True,
                 caption_extra=caption,
             )
@@ -1202,6 +1340,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 media_bytes=raw_bytes,
                 media_mime=mime,
                 forward_media=True,
@@ -1210,6 +1349,7 @@ async def handle_media_message(message: Message):
 
     elif message.voice:
         voice = message.voice
+        media_meta = {"type": "voice", "file_id": voice.file_id}
         raw_bytes, err = await _download_telegram_file(voice.file_id)
         mime = voice.mime_type or "audio/ogg"
         mem_desc = f"[Голосовое {voice.duration}с]{f': {caption}' if caption else ''}"
@@ -1227,6 +1367,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 forward_media=True,
                 caption_extra=caption,
             )
@@ -1246,6 +1387,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 media_bytes=raw_bytes,
                 media_mime=mime,
                 forward_media=True,
@@ -1255,6 +1397,7 @@ async def handle_media_message(message: Message):
     else:
         doc = message.document
         fname = doc.file_name or "файл"
+        media_meta = {"type": "document", "file_id": doc.file_id}
         ext = Path(fname).suffix.lower()
         raw_bytes, err = await _download_telegram_file(doc.file_id)
         mem_desc = f"[Файл {fname}]{f': {caption}' if caption else ''}"
@@ -1272,6 +1415,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 forward_media=True,
                 caption_extra=caption,
             )
@@ -1292,6 +1436,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 forward_media=True,
                 caption_extra=caption,
             )
@@ -1312,6 +1457,7 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                media_meta=media_meta,
                 media_bytes=raw_bytes,
                 media_mime=mime,
                 forward_media=True,
@@ -1337,7 +1483,7 @@ async def handle_message(message: Message):
             badge="💬",
             system_prompt=GIRLFRIEND_STYLE_PROMPT,
             turns_since_sticker=girlfriend_turns_since_sticker,
-            sticker_cooldown=5,
+            sticker_cooldown=10,
             prompt_text=message.text,
             memory_label=message.text,
         )
@@ -1350,7 +1496,7 @@ async def handle_message(message: Message):
             badge="👯‍♀️",
             system_prompt=FRIEND_STYLE_PROMPT,
             turns_since_sticker=friend_turns_since_sticker,
-            sticker_cooldown=7,
+            sticker_cooldown=12,
             prompt_text=message.text,
             memory_label=message.text,
         )
@@ -1374,6 +1520,36 @@ async def handle_message(message: Message):
                 "Залить его в ветку main на GitHub для перезапуска бота?",
                 reply_markup=get_owner_keyboard(confirm_mode=True),
             )
+            return
+
+        # Прямая отправка от лица бота в выбранный диалог
+        if active_impersonate_target:
+            resolved = _resolve_target(active_impersonate_target)
+            if not resolved:
+                await message.answer("Получатель недоступен.", reply_markup=get_owner_keyboard())
+                return
+            target_id, label, _ = resolved
+            text_to_send = message.text.strip()
+            if not text_to_send:
+                return
+            try:
+                await bot.send_message(chat_id=target_id, text=text_to_send)
+                history[target_id].append({"role": "assistant", "content": text_to_send, "media": None})
+                exchange_counter += 1
+                recent_exchanges.append({
+                    "idx": exchange_counter,
+                    "her": f"[Вручную от бота -> {label}]",
+                    "bot": text_to_send,
+                })
+                await message.answer(
+                    f"Отправлено {label} от лица бота:\n{text_to_send}",
+                    reply_markup=get_owner_keyboard(chat_mode=True),
+                )
+            except Exception as e:
+                await message.answer(
+                    f"Ошибка отправки {label}: {e}",
+                    reply_markup=get_owner_keyboard(chat_mode=True),
+                )
             return
 
         try:
