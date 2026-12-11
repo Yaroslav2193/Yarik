@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import Message, BufferedInputFile
 from google import genai
 from google.genai import types
 
@@ -25,8 +25,6 @@ EXAMPLES_FILE = Path("learned_examples.json")
 stickers_db: dict[str, dict[str, str]] = {}
 learned_examples: list[dict[str, str]] = []
 
-# Храним пронумерованные обмены репликами для разбора владельцем:
-# {"idx": 1, "her": "...", "bot": "..."}
 recent_exchanges: deque[dict] = deque(maxlen=30)
 exchange_counter = 0
 
@@ -191,12 +189,6 @@ async def make_summary(girl_msg: str, reply_join: str) -> str:
 
 
 def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
-    """
-    Распознаёт сообщения владельца вида:
-    - '3: я бы ответил так...' / '#3 ...'
-    - 'я бы ответил так...' / 'надо было ответить...'
-    Возвращает (номер_реплики_или_None, текст_эталонного_ответа) или None, если это обычный текст.
-    """
     stripped = text.strip()
     m = re.match(r"^#?(\d+)\s*[:\-]\s*(.+)$", stripped, flags=re.DOTALL)
     if m:
@@ -254,6 +246,21 @@ async def cmd_examples(message: Message):
     for i, ex in enumerate(learned_examples[-10:], start=max(1, len(learned_examples) - 9)):
         lines.append(f"{i}. Она: «{ex['her']}» → Ты: «{ex['ideal']}» ({ex['lesson']})")
     await message.answer("Последние разборы:\n" + "\n".join(lines))
+
+
+@dp.message(Command("export"), F.from_user.id == OWNER_ID)
+async def cmd_export(message: Message):
+    stickers_bytes = json.dumps(stickers_db, ensure_ascii=False, indent=2).encode("utf-8")
+    await message.answer_document(
+        BufferedInputFile(stickers_bytes, filename="stickers.json"),
+        caption=f"Стикеры ({len(stickers_db)} шт.) — залей в корень репозитория",
+    )
+
+    examples_bytes = json.dumps(learned_examples, ensure_ascii=False, indent=2).encode("utf-8")
+    await message.answer_document(
+        BufferedInputFile(examples_bytes, filename="learned_examples.json"),
+        caption=f"Разборы ({len(learned_examples)} шт.) — тоже можно залить в корень репозитория",
+    )
 
 
 @dp.message(F.text)
@@ -331,7 +338,7 @@ async def handle_message(message: Message):
             await message.answer(
                 "Бот активен. Кидай стикеры сюда для базы, либо напиши:\n"
                 "`я бы ответил: ...` (или `3: я бы ответил: ...`)\n"
-                "Команды: /status, /clear, /examples",
+                "Команды: /status, /clear, /examples, /export",
                 parse_mode="Markdown",
             )
 
