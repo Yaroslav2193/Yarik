@@ -779,14 +779,7 @@ async def cmd_confirm_bot_update(message: Message):
 
 @dp.message(F.text)
 async def handle_message(message: Message):
-    global (
-        exchange_counter,
-        girlfriend_turns_since_sticker,
-        friend_turns_since_sticker,
-        last_shown_sticker_key,
-        awaiting_bot_code,
-        pending_bot_code,
-    )
+    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key, awaiting_bot_code, pending_bot_code
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
