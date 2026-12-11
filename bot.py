@@ -1,10 +1,12 @@
 import os
 import re
 import json
+import base64
+import signal
 import asyncio
 from pathlib import Path
 from collections import defaultdict, deque
-from aiohttp import web
+from aiohttp import web, ClientSession
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message, BufferedInputFile
@@ -21,6 +23,11 @@ GIRLFRIEND_FRIEND_ID = int(os.environ.get("GIRLFRIEND_FRIEND_ID", "1069752548"))
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 PORT = int(os.environ.get("PORT", "10000"))
 
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "Yaroslav2193/Yarik").strip()
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
+GITHUB_SYNC_DELAY = float(os.environ.get("GITHUB_SYNC_DELAY", "60"))
+
 STICKERS_FILE = Path("stickers.json")
 EXAMPLES_FILE = Path("learned_examples.json")
 GLOBAL_RULES_FILE = Path("global_rules.json")
@@ -36,6 +43,10 @@ girlfriend_turns_since_sticker = 99
 friend_turns_since_sticker = 99
 last_shown_sticker_key: str | None = None
 
+dirty_files: set[str] = set()
+last_dirty_ts: float = 0.0
+sync_lock = asyncio.Lock()
+
 
 def load_json_file(path: Path, default):
     if path.exists():
@@ -47,10 +58,93 @@ def load_json_file(path: Path, default):
 
 
 def save_json_file(path: Path, data) -> None:
+    global last_dirty_ts
     path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    dirty_files.add(path.name)
+    last_dirty_ts = asyncio.get_running_loop().time()
+
+
+async def _push_single_file_to_github(session: ClientSession, filename: str) -> tuple[bool, str]:
+    file_path = Path(filename)
+    if not file_path.exists():
+        return False, f"{filename}: файл не найден"
+
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{filename}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    sha: str | None = None
+    async with session.get(url, headers=headers, params={"ref": GITHUB_BRANCH}) as resp:
+        if resp.status == 200:
+            info = await resp.json()
+            sha = info.get("sha")
+        elif resp.status not in (404,):
+            body = await resp.text()
+            return False, f"{filename}: ошибка GET {resp.status} ({body[:120]})"
+
+    content_b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
+    payload = {
+        "message": f"auto-sync {filename}",
+        "content": content_b64,
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        payload["sha"] = sha
+
+    async with session.put(url, headers=headers, json=payload) as put_resp:
+        if put_resp.status in (200, 201):
+            return True, f"{filename}: ок"
+        body = await put_resp.text()
+        return False, f"{filename}: ошибка PUT {put_resp.status} ({body[:120]})"
+
+
+async def sync_dirty_files_to_github(force: bool = False) -> list[str]:
+    global last_dirty_ts
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        return []
+
+    async with sync_lock:
+        if not dirty_files:
+            return []
+
+        now = asyncio.get_running_loop().time()
+        if not force and (now - last_dirty_ts) < GITHUB_SYNC_DELAY:
+            return []
+
+        to_sync = sorted(dirty_files)
+        results: list[str] = []
+        synced_ok: list[str] = []
+
+        async with ClientSession() as session:
+            for fname in to_sync:
+                ok, msg = await _push_single_file_to_github(session, fname)
+                results.append(msg)
+                if ok:
+                    synced_ok.append(fname)
+
+        for fname in synced_ok:
+            dirty_files.discard(fname)
+
+        if results:
+            print("GitHub sync:", " | ".join(results))
+        return results
+
+
+async def background_github_sync_loop() -> None:
+    while True:
+        try:
+            await asyncio.sleep(15)
+            await sync_dirty_files_to_github(force=False)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"GitHub sync loop error: {e}")
 
 
 GIRLFRIEND_STYLE_PROMPT = """
@@ -204,15 +298,6 @@ async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
 
 
 async def owner_chat_turn(owner_msg: str) -> dict:
-    """
-    Возвращает словарь:
-    {
-      "reply": str,
-      "rule": str | None,
-      "send_sticker": str | None,
-      "retag": tuple[str, str] | None
-    }
-    """
     recent_ex_lines = []
     for item in list(recent_exchanges)[-6:]:
         recent_ex_lines.append(f"#{item['idx']} {item['her']} -> Бот: {item['bot']}")
@@ -382,12 +467,27 @@ async def handle_owner_sticker(message: Message):
 @dp.message(Command("status"), F.from_user.id == OWNER_ID)
 async def cmd_status(message: Message):
     friend_status = str(GIRLFRIEND_FRIEND_ID) if GIRLFRIEND_FRIEND_ID else "не задан"
+    gh_status = f"{GITHUB_REPO} ({GITHUB_BRANCH})" if GITHUB_TOKEN else "токен не задан"
+    pending = ", ".join(sorted(dirty_files)) if dirty_files else "нет"
     await message.answer(
         f"В сети. Модель: {GEMINI_MODEL}.\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
         f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, общих правил: {len(global_rules)}.\n"
-        f"ID Полины: {friend_status}"
+        f"ID Полины: {friend_status}\n"
+        f"GitHub: {gh_status} | Ожидают пуша: {pending}"
     )
+
+
+@dp.message(Command("sync"), F.from_user.id == OWNER_ID)
+async def cmd_sync(message: Message):
+    if not GITHUB_TOKEN:
+        await message.answer("GITHUB_TOKEN не задан на Render — авто-пуш отключён.")
+        return
+    if not dirty_files:
+        await message.answer("Все изменения уже синхронизированы с GitHub.")
+        return
+    res = await sync_dirty_files_to_github(force=True)
+    await message.answer("Результат синка с GitHub:\n" + "\n".join(res))
 
 
 @dp.message(Command("clear"), F.from_user.id == OWNER_ID)
@@ -620,13 +720,26 @@ async def health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK")
 
 
-async def start_web_server() -> None:
+async def start_web_server() -> web.AppRunner:
     app = web.Application()
     app.router.add_get("/", health_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
+    return runner
+
+
+async def run_polling_with_retry() -> None:
+    while True:
+        try:
+            await dp.start_polling(bot, handle_signals=False)
+            break
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Polling error: {e}. Reconnecting in 5s...")
+            await asyncio.sleep(5)
 
 
 async def main() -> None:
@@ -634,8 +747,27 @@ async def main() -> None:
     stickers_db = load_json_file(STICKERS_FILE, {})
     learned_examples = load_json_file(EXAMPLES_FILE, [])
     global_rules = load_json_file(GLOBAL_RULES_FILE, [])
-    await start_web_server()
-    await dp.start_polling(bot)
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    runner = await start_web_server()
+    polling_task = asyncio.create_task(run_polling_with_retry())
+    sync_task = asyncio.create_task(background_github_sync_loop())
+
+    await stop_event.wait()
+    polling_task.cancel()
+    sync_task.cancel()
+    await asyncio.gather(polling_task, sync_task, return_exceptions=True)
+    await sync_dirty_files_to_github(force=True)
+    await bot.session.close()
+    await runner.cleanup()
 
 
 if __name__ == "__main__":
