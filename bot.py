@@ -16,7 +16,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 GIRLFRIEND_ID = int(os.environ.get("GIRLFRIEND_ID", "840776996"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "5647144827"))
-GIRLFRIEND_FRIEND_ID = int(os.environ.get("GIRLFRIEND_FRIEND_ID", "0"))
+GIRLFRIEND_FRIEND_ID = int(os.environ.get("GIRLFRIEND_FRIEND_ID", "1069752548"))
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 PORT = int(os.environ.get("PORT", "10000"))
@@ -96,11 +96,18 @@ FRIEND_STYLE_PROMPT = """
 - Стикеры используй ОЧЕНЬ РЕДКО — только если реально в тему шутки. Если не уверен — не ставь [STICKER:...].
 """
 
+OWNER_ASSISTANT_PROMPT = """
+Ты — помощник и напарник по настройке бота-аватара Werden. С тобой общается сам владелец бота (Werden).
+Отвечай живо, по делу, по-человечески, без канцелярита и заумностей — как толковый соавтор.
+Помогай разбирать переписки с Ксюшей и Полиной, обсуждать поведение бота, придумывать формулировки и промпты.
+"""
+
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 history: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=14))
+owner_chat_history: deque[dict[str, str]] = deque(maxlen=16)
 
 
 def _format_history_block(user_id: int, other_label: str) -> str:
@@ -109,6 +116,16 @@ def _format_history_block(user_id: int, other_label: str) -> str:
     lines = []
     for item in history[user_id]:
         role = other_label if item["role"] == "user" else "Werden"
+        lines.append(f"{role}: {item['content']}")
+    return "\n".join(lines)
+
+
+def _format_owner_chat_block() -> str:
+    if not owner_chat_history:
+        return "Начало беседы с владельцем."
+    lines = []
+    for item in owner_chat_history:
+        role = "Werden" if item["role"] == "user" else "Ассистент"
         lines.append(f"{role}: {item['content']}")
     return "\n".join(lines)
 
@@ -176,18 +193,52 @@ async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
     return (resp.text or "отвечать короче и ближе к живому стилю парня").strip().strip('"')
 
 
-async def normalize_global_rule(raw_text: str) -> str:
+async def extract_rule_from_owner_chat(owner_msg: str) -> str | None:
+    """
+    Определяет, задаёт ли владелец в свободной беседе инструкцию/пример/промпт по поведению бота
+    в переписках с Ксюшей или Полиной. Если да — возвращает краткое правило для сохранения.
+    Если это просто болтовня, вопрос или обсуждение — возвращает NONE.
+    """
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
         contents=(
-            "Преврати сообщение владельца в чёткое краткое правило или пример стиля для бота (до 18 слов, по-русски), "
-            "сохранив смысл и примеры пользователя:\n"
-            f"{raw_text}\n"
-            "Только готовое правило/пример, без лишних слов."
+            "Проанализируй сообщение владельца бота (парня). Он общается с ботом в свободной форме.\n"
+            "Реши: даёт ли он здесь установку, правило, пример фразы или промпт о том, КАК боту стоит "
+            "вести себя, говорить, шутить, реагировать или общаться с Ксюшей / Полиной?\n"
+            "Если ДА — сформулируй это в 1 краткое чёткое правило (до 20 слов), сохранив примеры/слова автора.\n"
+            "Если это просто вопрос, обсуждение, шутка или болтовня без инструкции для поведения бота — напиши строго: NONE\n\n"
+            f"Сообщение владельца:\n{owner_msg}"
         ),
-        config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=80),
+        config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=80),
     )
-    return (resp.text or raw_text).strip().strip('"')
+    out = (resp.text or "").strip().strip('"')
+    if not out or out.upper() == "NONE":
+        return None
+    return out
+
+
+async def generate_owner_assistant_reply(owner_msg: str) -> str:
+    recent_ex_lines = []
+    for item in list(recent_exchanges)[-6:]:
+        recent_ex_lines.append(f"#{item['idx']} {item['her']} -> Бот: {item['bot']}")
+    recent_ex_block = "\n".join(recent_ex_lines) if recent_ex_lines else "Недавних реплик пока нет."
+
+    prompt = (
+        f"Контекст вашей беседы:\n{_format_owner_chat_block()}\n\n"
+        f"Текущие общие правила бота:\n{_format_global_rules_block()}\n\n"
+        f"Последние реплики в диалогах:\n{recent_ex_block}\n\n"
+        f"Сообщение владельца:\n{owner_msg}"
+    )
+    resp = await client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=OWNER_ASSISTANT_PROMPT,
+            temperature=0.75,
+            max_output_tokens=320,
+        ),
+    )
+    return (resp.text or "Понял, записал на ус.").strip()
 
 
 async def generate_raw_reply(
@@ -278,31 +329,6 @@ def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
     return None
 
 
-def _is_general_rule_or_example(text: str) -> bool:
-    s = text.strip().lower()
-    general_prefixes = (
-        "правило:",
-        "пример:",
-        "примеры:",
-        "пиши так:",
-        "говори так:",
-        "не говори",
-        "больше не говори",
-        "хватит говорить",
-        "не пиши",
-        "больше не пиши",
-        "хватит писать",
-        "учитывай что",
-        "учитывай, что",
-        "в общем:",
-        "в общем ",
-        "всегда учитывай",
-        "когда она ",
-        "если она ",
-    )
-    return any(s.startswith(p) for p in general_prefixes)
-
-
 @dp.message(F.sticker, F.from_user.id == OWNER_ID)
 async def handle_owner_sticker(message: Message):
     file_id = message.sticker.file_id
@@ -334,6 +360,7 @@ async def cmd_clear(message: Message):
     history[GIRLFRIEND_ID].clear()
     if GIRLFRIEND_FRIEND_ID:
         history[GIRLFRIEND_FRIEND_ID].clear()
+    owner_chat_history.clear()
     await message.answer("Контекст диалогов очищен.")
 
 
@@ -439,8 +466,7 @@ async def handle_message(message: Message):
             f"💬 *Реплика #{ex_id} — Ксюша написала:*\n{user_text}\n\n"
             f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
             f"📌 *Суть:* {summary}\n\n"
-            f"_Правка реплики: `{ex_id}: я бы ответил...` или `я бы ответил...`_\n"
-            f"_Общее правило/пример: `не говори ...` / `пример: ...`_"
+            f"_Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме_"
         )
         await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
 
@@ -485,7 +511,7 @@ async def handle_message(message: Message):
             f"👯‍♀️ *Реплика #{ex_id} — Полина написала:*\n{user_text}\n\n"
             f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
             f"📌 *Суть:* {summary}\n\n"
-            f"_Правка реплики: `{ex_id}: я бы ответил...` или `я бы ответил...`_"
+            f"_Разбор реплики: напиши `{ex_id}: я бы ответил...` или обсуди со мной в чате_"
         )
         await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
 
@@ -504,7 +530,7 @@ async def handle_message(message: Message):
                     target_item = recent_exchanges[-1]
 
             if not target_item:
-                await message.answer("Не нашёл такую реплику в недавних — проверь номер или сначала пусть будет диалог.")
+                await message.answer("Не нашёл такую реплику в недавних — проверь номер или напиши мне просто так, обсудим.")
                 return
 
             lesson = await extract_lesson(target_item["her"], target_item["bot"], ideal_text)
@@ -519,21 +545,21 @@ async def handle_message(message: Message):
                 f"Запомнил разбор к #{target_item['idx']} (всего: {len(learned_examples)}).\n"
                 f"Правило: {lesson}"
             )
-        elif _is_general_rule_or_example(message.text):
-            rule_text = await normalize_global_rule(message.text)
-            global_rules.append(rule_text)
+            return
+
+        # Обычная беседа с владельцем: отвечаем как собеседник и при необходимости фиксируем установку/промпт
+        extracted_rule = await extract_rule_from_owner_chat(message.text)
+        saved_note = ""
+        if extracted_rule:
+            global_rules.append(extracted_rule)
             save_json_file(GLOBAL_RULES_FILE, global_rules)
-            await message.answer(
-                f"Записал общее правило/пример (#{len(global_rules)}):\n{rule_text}"
-            )
-        else:
-            await message.answer(
-                "Бот активен. Кидай стикеры для базы или пиши:\n"
-                "• общее правило/пример: `не говори ...` / `пример: ...`\n"
-                "• правку реплики: `я бы ответил: ...` или `7: я бы ответил: ...`\n"
-                "Команды: /status, /clear, /rules, /delrule, /examples, /export",
-                parse_mode="Markdown",
-            )
+            saved_note = f"\n\n✅ *Зафиксировал в правила (#{len(global_rules)}):* {extracted_rule}"
+
+        assistant_reply = await generate_owner_assistant_reply(message.text)
+        owner_chat_history.append({"role": "user", "content": message.text})
+        owner_chat_history.append({"role": "assistant", "content": assistant_reply})
+
+        await message.answer(assistant_reply + saved_note, parse_mode="Markdown")
 
     else:
         await message.answer("Этот бот работает только в приватном режиме.")
