@@ -4,6 +4,8 @@ import json
 import base64
 import signal
 import asyncio
+import mimetypes
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from collections import defaultdict, deque
 from aiohttp import web, ClientSession
@@ -33,6 +35,17 @@ GITHUB_REPO = os.environ.get("GITHUB_REPO", "Yaroslav2193/Yarik").strip()
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
 GITHUB_SYNC_DELAY = float(os.environ.get("GITHUB_SYNC_DELAY", "60"))
 
+MSK_TZ = timezone(timedelta(hours=3))
+AUTO_PING_SILENCE_SECONDS = int(os.environ.get("AUTO_PING_SILENCE_HOURS", "4")) * 3600
+AUTO_PING_START_HOUR = int(os.environ.get("AUTO_PING_START_HOUR", "10"))
+AUTO_PING_END_HOUR = int(os.environ.get("AUTO_PING_END_HOUR", "23"))
+
+MAX_MEDIA_BYTES = 10 * 1024 * 1024
+TEXT_EXTENSIONS = {
+    ".txt", ".md", ".csv", ".json", ".py", ".log",
+    ".xml", ".yaml", ".yml", ".html", ".css", ".js", ".ts",
+}
+
 STICKERS_FILE = Path("stickers.json")
 EXAMPLES_FILE = Path("learned_examples.json")
 GLOBAL_RULES_FILE = Path("global_rules.json")
@@ -47,6 +60,10 @@ exchange_counter = 0
 girlfriend_turns_since_sticker = 99
 friend_turns_since_sticker = 99
 last_shown_sticker_key: str | None = None
+
+last_incoming_ts: dict[int, float] = {}
+auto_ping_sent_for_cycle: dict[int, bool] = defaultdict(bool)
+auto_ping_enabled: bool = True
 
 dirty_files: set[str] = set()
 last_dirty_ts: float = 0.0
@@ -63,6 +80,7 @@ BTN_SYNC = "🔄 Синк GitHub"
 BTN_EXPORT = "📥 Экспорт файлов"
 BTN_UPDATE_BOT = "🛠 Обновить bot.py"
 BTN_CLEAR = "🧹 Очистить память"
+BTN_AUTOPING = "🔔 Авто-пинг"
 BTN_CONFIRM_BOT = "✅ Залить bot.py"
 BTN_CANCEL_BOT = "❌ Отмена"
 
@@ -77,13 +95,18 @@ def get_owner_keyboard(confirm_mode: bool = False) -> ReplyKeyboardMarkup:
         )
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_RULES)],
-            [KeyboardButton(text=BTN_STICKERS), KeyboardButton(text=BTN_EXAMPLES)],
-            [KeyboardButton(text=BTN_SYNC), KeyboardButton(text=BTN_EXPORT)],
-            [KeyboardButton(text=BTN_UPDATE_BOT), KeyboardButton(text=BTN_CLEAR)],
+            [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_AUTOPING)],
+            [KeyboardButton(text=BTN_RULES), KeyboardButton(text=BTN_STICKERS)],
+            [KeyboardButton(text=BTN_EXAMPLES), KeyboardButton(text=BTN_SYNC)],
+            [KeyboardButton(text=BTN_EXPORT), KeyboardButton(text=BTN_UPDATE_BOT)],
+            [KeyboardButton(text=BTN_CLEAR)],
         ],
         resize_keyboard=True,
     )
+
+
+def msk_now() -> datetime:
+    return datetime.now(MSK_TZ)
 
 
 def load_json_file(path: Path, default):
@@ -241,6 +264,7 @@ GIRLFRIEND_STYLE_PROMPT = """
 - Вы сейчас на расстоянии — парень далеко и не может прямо сейчас обнять вживую. Не пиши дежурное «иди сюда обниму» и не притворяйся, что сидишь рядом в одной комнате.
 - Тёплые и добрые слова пиши по-свойски, живо и искренне — как говорит сам парень, без приторной ванили, без шаблонного ИИ-слащавого тона и без психологии.
 - Всегда внимательно читай, кто именно что сказал: если речь о советах или словах Полины — не путай её с парнем.
+- Если тебе прислали фото, голосовое или файл — реагируй на их реальное содержание живо и естественно, как парень в переписке.
 
 Жёсткие запреты по словам и повторам:
 - Слово «умочка» (и «умничка») используй ТОЛЬКО когда реально есть повод искренне похвалить за поступок/успех. Строго ЗАПРЕЩЕНО говорить «умочка» с сарказмом, в упрёк, когда она голодная, усталая, болеет, обижена или просит не говорить это слово.
@@ -290,6 +314,11 @@ RETAG: <ключ_стикера> | <новое короткое описание
 
 Если в сообщении владельца есть установка, правило, пример фразы или промпт для поведения бота с Ксюшей/Полиной — в последней строке напиши:
 RULE: <краткое правило до 20 слов>
+
+Если владелец просит написать Ксюше или Полине первым (например: "напиши Ксюше спроси как она", "напиши Полине узнай как дела") — в самой последней строке напиши:
+PING: girlfriend | <задача или повод>
+или
+PING: friend | <задача или повод>
 """
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -353,6 +382,17 @@ def _format_global_rules_block() -> str:
     return "\n".join(f"- {r}" for r in tail)
 
 
+async def _download_telegram_file(file_id: str, max_bytes: int = MAX_MEDIA_BYTES) -> tuple[bytes | None, str | None]:
+    file_info = await bot.get_file(file_id)
+    if file_info.file_size and file_info.file_size > max_bytes:
+        return None, "Файл слишком большой (лимит 10 МБ)."
+    downloaded = await bot.download_file(file_info.file_path)
+    raw = downloaded.read()
+    if len(raw) > max_bytes:
+        return None, "Файл слишком большой (лимит 10 МБ)."
+    return raw, None
+
+
 async def describe_sticker(emoji: str | None) -> str:
     hint = f"Эмодзи стикера в Telegram: {emoji}" if emoji else "Эмодзи не указан."
     resp = await client.aio.models.generate_content(
@@ -401,6 +441,8 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         "- SEND_STICKER: <ключ из базы, например s1>\n"
         "- RETAG: <ключ> | <новое описание 2-5 слов>\n"
         "- RULE: <краткое правило до 20 слов>\n"
+        "- PING: girlfriend | <задача или повод>\n"
+        "- PING: friend | <задача или повод>\n"
         "Если служебные действия не нужны — не пиши эти строки."
     )
     resp = await client.aio.models.generate_content(
@@ -409,16 +451,17 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         config=types.GenerateContentConfig(
             system_instruction=OWNER_ASSISTANT_PROMPT,
             temperature=0.75,
-            max_output_tokens=360,
+            max_output_tokens=380,
         ),
     )
     raw = (resp.text or "").strip()
     if not raw:
-        return {"reply": "На связи, слышу тебя.", "rule": None, "send_sticker": None, "retag": None}
+        return {"reply": "На связи, слышу тебя.", "rule": None, "send_sticker": None, "retag": None, "ping": None}
 
     rule: str | None = None
     send_sticker: str | None = None
     retag: tuple[str, str] | None = None
+    ping: tuple[str, str] | None = None
     kept_lines: list[str] = []
 
     for line in raw.splitlines():
@@ -426,6 +469,7 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         m_rule = re.match(r"^RULE\s*:\s*(.+)$", s, flags=re.IGNORECASE)
         m_sticker = re.match(r"^SEND_STICKER\s*:\s*([A-Za-z0-9_-]+)$", s, flags=re.IGNORECASE)
         m_retag = re.match(r"^RETAG\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
+        m_ping = re.match(r"^PING\s*:\s*(girlfriend|friend)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
 
         if m_rule:
             candidate = m_rule.group(1).strip().strip('"')
@@ -440,11 +484,16 @@ async def owner_chat_turn(owner_msg: str) -> dict:
             new_tag = m_retag.group(2).strip().strip('"')
             if key in stickers_db and new_tag:
                 retag = (key, new_tag)
+        elif m_ping:
+            target = m_ping.group(1).strip().lower()
+            reason = m_ping.group(2).strip().strip('"')
+            if reason:
+                ping = (target, reason)
         else:
             kept_lines.append(line)
 
     reply_text = "\n".join(kept_lines).strip() or "Понял тебя."
-    return {"reply": reply_text, "rule": rule, "send_sticker": send_sticker, "retag": retag}
+    return {"reply": reply_text, "rule": rule, "send_sticker": send_sticker, "retag": retag, "ping": ping}
 
 
 async def generate_raw_reply(
@@ -454,6 +503,8 @@ async def generate_raw_reply(
     system_prompt: str,
     other_label: str,
     allow_sticker: bool,
+    media_bytes: bytes | None = None,
+    media_mime: str | None = None,
 ) -> str:
     sticker_block = (
         f"Доступные стикеры (используй редко, только если прямо в тему):\n{_format_stickers_block()}"
@@ -469,13 +520,51 @@ async def generate_raw_reply(
         f"Сообщение от {other_label}:\n{user_text}\n\n"
         "Дай ответ пачкой коротких сообщений через ||."
     )
+
+    contents: list = []
+    if media_bytes and media_mime:
+        contents.append(types.Part.from_bytes(data=media_bytes, mime_type=media_mime))
+    contents.append(prompt)
+
+    resp = await client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.92,
+            max_output_tokens=200,
+        ),
+    )
+    return (resp.text or "").strip()
+
+
+async def generate_first_message(
+    user_id: int,
+    *,
+    system_prompt: str,
+    other_label: str,
+    reason: str,
+    is_auto: bool,
+) -> str:
+    mode_hint = (
+        "Ты сам решил написать первым после долгой паузы — ненавязчиво, по-свойски, без упрёков."
+        if is_auto
+        else f"Парень попросил тебя написать первым. Повод/задача: {reason}"
+    )
+    prompt = (
+        f"Контекст недавней переписки:\n{_format_history_block(user_id, other_label)}\n\n"
+        f"Твои недавние реплики (НЕ повторяй их):\n{_format_recent_bot_phrases(user_id)}\n\n"
+        f"Общие правила парня:\n{_format_global_rules_block()}\n\n"
+        f"{mode_hint}\n"
+        f"Напиши {other_label} первым пачкой из 1-2 коротких сообщений через || (без тегов стикеров)."
+    )
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
-            temperature=0.92,
-            max_output_tokens=180,
+            temperature=0.9,
+            max_output_tokens=140,
         ),
     )
     return (resp.text or "").strip()
@@ -499,6 +588,86 @@ def _parse_parts(raw: str, allow_sticker: bool) -> tuple[list[str], str | None]:
     return parts[:4], chosen_key
 
 
+async def send_proactive_message(target_kind: str, reason: str, *, is_auto: bool) -> tuple[bool, str]:
+    global exchange_counter
+
+    if target_kind == "girlfriend":
+        target_id = GIRLFRIEND_ID
+        label = "Ксюша"
+        prompt = GIRLFRIEND_STYLE_PROMPT
+    elif target_kind == "friend":
+        if not GIRLFRIEND_FRIEND_ID:
+            return False, "ID Полины не задан."
+        target_id = GIRLFRIEND_FRIEND_ID
+        label = "Полина"
+        prompt = FRIEND_STYLE_PROMPT
+    else:
+        return False, "Неизвестный получатель."
+
+    raw_msg = await generate_first_message(
+        target_id,
+        system_prompt=prompt,
+        other_label=label,
+        reason=reason,
+        is_auto=is_auto,
+    )
+    parts, _ = _parse_parts(raw_msg, allow_sticker=False)
+    if not parts:
+        parts = ["привет, как дела" if target_kind == "girlfriend" else "привет, как настрой"]
+
+    joined_for_memory = " / ".join(parts)
+    history[target_id].append({"role": "assistant", "content": joined_for_memory})
+
+    for idx, part in enumerate(parts):
+        await bot.send_message(chat_id=target_id, text=part)
+        if idx < len(parts) - 1:
+            await asyncio.sleep(0.8)
+
+    exchange_counter += 1
+    ex_id = exchange_counter
+    tag_prefix = "[Авто-пинг]" if is_auto else f"[По просьбе: {reason}]"
+    recent_exchanges.append({"idx": ex_id, "her": f"{tag_prefix} -> {label}", "bot": joined_for_memory})
+
+    report = (
+        f"{'🔔 Авто-пинг' if is_auto else '📤 Написал первым'} #{ex_id} для {label}:\n"
+        f"{joined_for_memory}\n\n"
+        f"Повод: {reason}"
+    )
+    await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
+    return True, joined_for_memory
+
+
+async def background_proactive_loop() -> None:
+    while True:
+        try:
+            await asyncio.sleep(300)
+            if not auto_ping_enabled:
+                continue
+
+            now_msk = msk_now()
+            if not (AUTO_PING_START_HOUR <= now_msk.hour < AUTO_PING_END_HOUR):
+                continue
+
+            last_ts = last_incoming_ts.get(GIRLFRIEND_ID)
+            if last_ts is None:
+                continue
+
+            loop_now = asyncio.get_running_loop().time()
+            silence_elapsed = loop_now - last_ts
+            if silence_elapsed >= AUTO_PING_SILENCE_SECONDS and not auto_ping_sent_for_cycle[GIRLFRIEND_ID]:
+                auto_ping_sent_for_cycle[GIRLFRIEND_ID] = True
+                hours_silent = int(silence_elapsed // 3600)
+                await send_proactive_message(
+                    "girlfriend",
+                    f"не писала около {hours_silent} ч (по МСК)",
+                    is_auto=True,
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Proactive loop error: {e}")
+
+
 async def make_summary(who: str, msg: str, reply_join: str) -> str:
     prompt = (
         "Сделай короткую выжимку в 1-2 предложениях для парня: что написал собеседник, "
@@ -514,6 +683,72 @@ async def make_summary(who: str, msg: str, reply_join: str) -> str:
         ),
     )
     return (resp.text or "").strip()
+
+
+async def _process_interlocutor_input(
+    message: Message,
+    *,
+    sender_id: int,
+    label: str,
+    badge: str,
+    system_prompt: str,
+    turns_since_sticker: int,
+    sticker_cooldown: int,
+    prompt_text: str,
+    memory_label: str,
+    media_bytes: bytes | None = None,
+    media_mime: str | None = None,
+) -> int:
+    global exchange_counter
+
+    last_incoming_ts[sender_id] = asyncio.get_running_loop().time()
+    auto_ping_sent_for_cycle[sender_id] = False
+
+    allow_sticker = turns_since_sticker >= sticker_cooldown
+    raw_reply = await generate_raw_reply(
+        prompt_text,
+        sender_id,
+        system_prompt=system_prompt,
+        other_label=label,
+        allow_sticker=allow_sticker,
+        media_bytes=media_bytes,
+        media_mime=media_mime,
+    )
+    parts, sticker_key = _parse_parts(raw_reply, allow_sticker=allow_sticker)
+    if not parts:
+        parts = ["тут я" if sender_id == GIRLFRIEND_ID else "давай колись, что там"]
+
+    joined_for_memory = " / ".join(parts)
+    history[sender_id].append({"role": "user", "content": memory_label})
+    history[sender_id].append({"role": "assistant", "content": joined_for_memory})
+
+    for idx, part in enumerate(parts):
+        await message.answer(part)
+        if idx < len(parts) - 1:
+            await asyncio.sleep(0.8)
+
+    sticker_note = ""
+    if sticker_key and sticker_key in stickers_db:
+        await asyncio.sleep(0.6)
+        await message.answer_sticker(stickers_db[sticker_key]["file_id"])
+        new_turns = 0
+        sticker_note = f"\n📎 Стикер: {stickers_db[sticker_key]['tag']}"
+    else:
+        new_turns = turns_since_sticker + 1
+
+    exchange_counter += 1
+    ex_id = exchange_counter
+    recent_exchanges.append({"idx": ex_id, "her": f"[{label}] {memory_label}", "bot": joined_for_memory})
+
+    summary = await make_summary(label, memory_label, joined_for_memory)
+    report = (
+        f"{badge} Реплика #{ex_id} — {label} прислала:\n{memory_label}\n\n"
+        f"🤖 Бот ответил:\n{joined_for_memory}{sticker_note}\n\n"
+        f"📌 Суть: {summary}\n\n"
+        f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
+    )
+    await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
+    return new_turns
 
 
 def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
@@ -539,6 +774,19 @@ def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
 async def cmd_menu(message: Message):
     await message.answer(
         "Меню управления ботом подключено. Выбирай нужную кнопку снизу:",
+        reply_markup=get_owner_keyboard(),
+    )
+
+
+@dp.message(F.text == BTN_AUTOPING, F.from_user.id == OWNER_ID)
+async def cmd_toggle_autoping(message: Message):
+    global auto_ping_enabled
+    auto_ping_enabled = not auto_ping_enabled
+    state_str = "ВКЛ" if auto_ping_enabled else "ВЫКЛ"
+    hours_sil = AUTO_PING_SILENCE_SECONDS // 3600
+    await message.answer(
+        f"Авто-пинг: {state_str}\n"
+        f"Окно: {AUTO_PING_START_HOUR:02d}:00–{AUTO_PING_END_HOUR:02d}:00 МСК, тишина {hours_sil} ч.",
         reply_markup=get_owner_keyboard(),
     )
 
@@ -576,10 +824,12 @@ async def handle_owner_document(message: Message):
         )
         return
 
-    file_info = await bot.get_file(doc.file_id)
-    downloaded = await bot.download_file(file_info.file_path)
-    code_text = downloaded.read().decode("utf-8", errors="replace")
+    raw_bytes, err = await _download_telegram_file(doc.file_id)
+    if err or raw_bytes is None:
+        await message.answer(err or "Не удалось скачать файл.", reply_markup=get_owner_keyboard())
+        return
 
+    code_text = raw_bytes.decode("utf-8", errors="replace")
     ok, msg = _validate_python_code(code_text)
     if not ok:
         await message.answer(f"Файл не прошёл проверку: {msg}", reply_markup=get_owner_keyboard())
@@ -601,10 +851,14 @@ async def cmd_status(message: Message):
     friend_status = str(GIRLFRIEND_FRIEND_ID) if GIRLFRIEND_FRIEND_ID else "не задан"
     gh_status = f"{GITHUB_REPO} ({GITHUB_BRANCH})" if GITHUB_TOKEN else "токен не задан"
     pending = ", ".join(sorted(dirty_files)) if dirty_files else "нет"
+    ping_state = "ВКЛ" if auto_ping_enabled else "ВЫКЛ"
+    hours_sil = AUTO_PING_SILENCE_SECONDS // 3600
+    now_str = msk_now().strftime("%H:%M МСК")
     await message.answer(
-        f"В сети. Модель: {GEMINI_MODEL}.\n"
+        f"В сети ({now_str}). Модель: {GEMINI_MODEL}.\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
         f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, общих правил: {len(global_rules)}.\n"
+        f"Авто-пинг: {ping_state} ({hours_sil} ч, {AUTO_PING_START_HOUR:02d}:00–{AUTO_PING_END_HOUR:02d}:00 МСК)\n"
         f"ID Полины: {friend_status}\n"
         f"GitHub: {gh_status} | Ожидают пуша: {pending}",
         reply_markup=get_owner_keyboard(),
@@ -777,100 +1031,172 @@ async def cmd_confirm_bot_update(message: Message):
         )
 
 
+@dp.message(F.photo | F.voice | F.document)
+async def handle_media_message(message: Message):
+    global girlfriend_turns_since_sticker, friend_turns_since_sticker
+    sender_id = message.from_user.id
+
+    if sender_id == GIRLFRIEND_ID:
+        label = "Ксюша"
+        badge = "💬"
+        sys_prompt = GIRLFRIEND_STYLE_PROMPT
+        turns_now = girlfriend_turns_since_sticker
+        cooldown = 5
+    elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
+        label = "Полина"
+        badge = "👯‍♀️"
+        sys_prompt = FRIEND_STYLE_PROMPT
+        turns_now = friend_turns_since_sticker
+        cooldown = 7
+    elif sender_id == OWNER_ID:
+        await message.answer(
+            "Если хочешь обновить код бота — пришли файл `.py`, стикер — запомню как стикер.",
+            reply_markup=get_owner_keyboard(),
+        )
+        return
+    else:
+        await message.answer("Этот бот работает только в приватном режиме.")
+        return
+
+    caption = (message.caption or "").strip()
+
+    if message.photo:
+        photo = message.photo[-1]
+        raw_bytes, err = await _download_telegram_file(photo.file_id)
+        if err or raw_bytes is None:
+            await message.answer("не удалось открыть фотку, скинь ещё раз поменьше")
+            return
+        mem_desc = f"[Фото]{f': {caption}' if caption else ''}"
+        prompt_desc = (
+            f"Прислала фотографию. Подпись к фото: {caption}"
+            if caption
+            else "Прислала фотографию без подписи. Отреагируй на то, что на ней."
+        )
+        updated_turns = await _process_interlocutor_input(
+            message,
+            sender_id=sender_id,
+            label=label,
+            badge=badge,
+            system_prompt=sys_prompt,
+            turns_since_sticker=turns_now,
+            sticker_cooldown=cooldown,
+            prompt_text=prompt_desc,
+            memory_label=mem_desc,
+            media_bytes=raw_bytes,
+            media_mime="image/jpeg",
+        )
+    elif message.voice:
+        voice = message.voice
+        raw_bytes, err = await _download_telegram_file(voice.file_id)
+        if err or raw_bytes is None:
+            await message.answer("не прогрузилось голосовое, повтори")
+            return
+        mime = voice.mime_type or "audio/ogg"
+        mem_desc = f"[Голосовое {voice.duration}с]{f': {caption}' if caption else ''}"
+        prompt_desc = (
+            f"Прислала голосовое сообщение ({voice.duration} сек). Доп. подпись: {caption}"
+            if caption
+            else f"Прислала голосовое сообщение ({voice.duration} сек). Послушай и ответь по смыслу и тону."
+        )
+        updated_turns = await _process_interlocutor_input(
+            message,
+            sender_id=sender_id,
+            label=label,
+            badge=badge,
+            system_prompt=sys_prompt,
+            turns_since_sticker=turns_now,
+            sticker_cooldown=cooldown,
+            prompt_text=prompt_desc,
+            memory_label=mem_desc,
+            media_bytes=raw_bytes,
+            media_mime=mime,
+        )
+    else:
+        doc = message.document
+        fname = doc.file_name or "файл"
+        ext = Path(fname).suffix.lower()
+        raw_bytes, err = await _download_telegram_file(doc.file_id)
+        if err or raw_bytes is None:
+            await message.answer("файл слишком тяжёлый, скинь поменьше или текстом")
+            return
+
+        if ext in TEXT_EXTENSIONS or (doc.mime_type and doc.mime_type.startswith("text/")):
+            decoded = raw_bytes.decode("utf-8", errors="replace")[:12000]
+            mem_desc = f"[Файл {fname}]{f': {caption}' if caption else ''}"
+            prompt_desc = (
+                f"Прислала файл `{fname}`.\n"
+                f"{f'Подпись: {caption}\n' if caption else ''}"
+                f"Содержимое файла:\n```\n{decoded}\n```"
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+            )
+        else:
+            mime = doc.mime_type or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            mem_desc = f"[Файл {fname}]{f': {caption}' if caption else ''}"
+            prompt_desc = (
+                f"Прислала файл `{fname}` ({mime}). "
+                f"{f'Подпись: {caption}. ' if caption else ''}"
+                "Изучи файл и ответь по делу."
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                media_bytes=raw_bytes,
+                media_mime=mime,
+            )
+
+    if sender_id == GIRLFRIEND_ID:
+        girlfriend_turns_since_sticker = updated_turns
+    else:
+        friend_turns_since_sticker = updated_turns
+
+
 @dp.message(F.text)
 async def handle_message(message: Message):
     global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key, awaiting_bot_code, pending_bot_code
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
-        user_text = message.text
-        allow_sticker = girlfriend_turns_since_sticker >= 5
-        raw_reply = await generate_raw_reply(
-            user_text,
-            sender_id,
+        girlfriend_turns_since_sticker = await _process_interlocutor_input(
+            message,
+            sender_id=sender_id,
+            label="Ксюша",
+            badge="💬",
             system_prompt=GIRLFRIEND_STYLE_PROMPT,
-            other_label="Ксюша",
-            allow_sticker=allow_sticker,
+            turns_since_sticker=girlfriend_turns_since_sticker,
+            sticker_cooldown=5,
+            prompt_text=message.text,
+            memory_label=message.text,
         )
-        parts, sticker_key = _parse_parts(raw_reply, allow_sticker=allow_sticker)
-        if not parts:
-            parts = ["тут я"]
-
-        joined_for_memory = " / ".join(parts)
-        history[sender_id].append({"role": "user", "content": user_text})
-        history[sender_id].append({"role": "assistant", "content": joined_for_memory})
-
-        for idx, part in enumerate(parts):
-            await message.answer(part)
-            if idx < len(parts) - 1:
-                await asyncio.sleep(0.8)
-
-        sticker_note = ""
-        if sticker_key and sticker_key in stickers_db:
-            await asyncio.sleep(0.6)
-            await message.answer_sticker(stickers_db[sticker_key]["file_id"])
-            girlfriend_turns_since_sticker = 0
-            sticker_note = f"\n📎 Стикер: {stickers_db[sticker_key]['tag']}"
-        else:
-            girlfriend_turns_since_sticker += 1
-
-        exchange_counter += 1
-        ex_id = exchange_counter
-        recent_exchanges.append({"idx": ex_id, "her": f"[Ксюша] {user_text}", "bot": joined_for_memory})
-
-        summary = await make_summary("Ксюша", user_text, joined_for_memory)
-        report = (
-            f"💬 Реплика #{ex_id} — Ксюша написала:\n{user_text}\n\n"
-            f"🤖 Бот ответил:\n{joined_for_memory}{sticker_note}\n\n"
-            f"📌 Суть: {summary}\n\n"
-            f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
-        )
-        await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
 
     elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
-        user_text = message.text
-        allow_sticker = friend_turns_since_sticker >= 7
-        raw_reply = await generate_raw_reply(
-            user_text,
-            sender_id,
+        friend_turns_since_sticker = await _process_interlocutor_input(
+            message,
+            sender_id=sender_id,
+            label="Полина",
+            badge="👯‍♀️",
             system_prompt=FRIEND_STYLE_PROMPT,
-            other_label="Полина",
-            allow_sticker=allow_sticker,
+            turns_since_sticker=friend_turns_since_sticker,
+            sticker_cooldown=7,
+            prompt_text=message.text,
+            memory_label=message.text,
         )
-        parts, sticker_key = _parse_parts(raw_reply, allow_sticker=allow_sticker)
-        if not parts:
-            parts = ["давай колись, что опять учудила"]
-
-        joined_for_memory = " / ".join(parts)
-        history[sender_id].append({"role": "user", "content": user_text})
-        history[sender_id].append({"role": "assistant", "content": joined_for_memory})
-
-        for idx, part in enumerate(parts):
-            await message.answer(part)
-            if idx < len(parts) - 1:
-                await asyncio.sleep(0.8)
-
-        sticker_note = ""
-        if sticker_key and sticker_key in stickers_db:
-            await asyncio.sleep(0.6)
-            await message.answer_sticker(stickers_db[sticker_key]["file_id"])
-            friend_turns_since_sticker = 0
-            sticker_note = f"\n📎 Стикер: {stickers_db[sticker_key]['tag']}"
-        else:
-            friend_turns_since_sticker += 1
-
-        exchange_counter += 1
-        ex_id = exchange_counter
-        recent_exchanges.append({"idx": ex_id, "her": f"[Полина] {user_text}", "bot": joined_for_memory})
-
-        summary = await make_summary("Полина", user_text, joined_for_memory)
-        report = (
-            f"👯‍♀️ Реплика #{ex_id} — Полина написала:\n{user_text}\n\n"
-            f"🤖 Бот ответил:\n{joined_for_memory}{sticker_note}\n\n"
-            f"📌 Суть: {summary}\n\n"
-            f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или обсуди со мной в чате"
-        )
-        await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
 
     elif sender_id == OWNER_ID:
         if awaiting_bot_code:
@@ -949,6 +1275,12 @@ async def handle_message(message: Message):
             extra = ("\n\n[" + " | ".join(notes) + "]") if notes else ""
             await message.answer(res["reply"] + extra, reply_markup=get_owner_keyboard())
 
+            if res["ping"]:
+                p_target, p_reason = res["ping"]
+                ok_ping, p_info = await send_proactive_message(p_target, p_reason, is_auto=False)
+                if not ok_ping:
+                    await message.answer(f"Не удалось написать первым: {p_info}", reply_markup=get_owner_keyboard())
+
             if res["send_sticker"] and res["send_sticker"] in stickers_db:
                 s_key = res["send_sticker"]
                 last_shown_sticker_key = s_key
@@ -1012,11 +1344,13 @@ async def main() -> None:
     runner = await start_web_server()
     polling_task = asyncio.create_task(run_polling_with_retry())
     sync_task = asyncio.create_task(background_github_sync_loop())
+    proactive_task = asyncio.create_task(background_proactive_loop())
 
     await stop_event.wait()
     polling_task.cancel()
     sync_task.cancel()
-    await asyncio.gather(polling_task, sync_task, return_exceptions=True)
+    proactive_task.cancel()
+    await asyncio.gather(polling_task, sync_task, proactive_task, return_exceptions=True)
     await sync_dirty_files_to_github(force=True)
     await bot.session.close()
     await runner.cleanup()
