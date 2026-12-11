@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import asyncio
 from pathlib import Path
@@ -15,27 +16,33 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 GIRLFRIEND_ID = int(os.environ.get("GIRLFRIEND_ID", "840776996"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "5647144827"))
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 PORT = int(os.environ.get("PORT", "10000"))
 
 STICKERS_FILE = Path("stickers.json")
+EXAMPLES_FILE = Path("learned_examples.json")
 
-# Формат: {"s1": {"file_id": "...", "tag": "угар/смех"}, ...}
 stickers_db: dict[str, dict[str, str]] = {}
+learned_examples: list[dict[str, str]] = []
+
+# Храним пронумерованные обмены репликами для разбора владельцем:
+# {"idx": 1, "her": "...", "bot": "..."}
+recent_exchanges: deque[dict] = deque(maxlen=30)
+exchange_counter = 0
 
 
-def load_stickers() -> None:
-    global stickers_db
-    if STICKERS_FILE.exists():
+def load_json_file(path: Path, default):
+    if path.exists():
         try:
-            stickers_db = json.loads(STICKERS_FILE.read_text(encoding="utf-8"))
+            return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
-            stickers_db = {}
+            return default
+    return default
 
 
-def save_stickers() -> None:
-    STICKERS_FILE.write_text(
-        json.dumps(stickers_db, ensure_ascii=False, indent=2),
+def save_json_file(path: Path, data) -> None:
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -87,6 +94,19 @@ def _format_stickers_block() -> str:
     return "\n".join(f"- {k}: {v['tag']}" for k, v in stickers_db.items())
 
 
+def _format_learned_examples_block() -> str:
+    if not learned_examples:
+        return "Дополнительных разборов пока нет."
+    tail = learned_examples[-15:]
+    lines = []
+    for ex in tail:
+        lines.append(
+            f"- Она: \"{ex['her']}\" -> Правильно ответить как парень: \"{ex['ideal']}\" "
+            f"(урок: {ex['lesson']})"
+        )
+    return "\n".join(lines)
+
+
 async def describe_sticker(emoji: str | None) -> str:
     hint = f"Эмодзи стикера в Telegram: {emoji}" if emoji else "Эмодзи не указан."
     resp = await client.aio.models.generate_content(
@@ -102,9 +122,25 @@ async def describe_sticker(emoji: str | None) -> str:
     return (resp.text or "эмоция").strip().strip('"')
 
 
+async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
+    resp = await client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=(
+            "Сформулируй в 1 короткой фразе (до 12 слов) правило стиля парня на основе правки:\n"
+            f"Она сказала: {her_msg}\n"
+            f"Бот ответил: {bot_reply}\n"
+            f"Парень сказал бы так: {ideal_reply}\n"
+            "Только само правило, без лишних слов."
+        ),
+        config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=60),
+    )
+    return (resp.text or "отвечать короче и ближе к живому стилю парня").strip().strip('"')
+
+
 async def generate_raw_reply(user_text: str, user_id: int) -> str:
     prompt = (
         f"Контекст диалога:\n{_format_history_block(user_id)}\n\n"
+        f"Живые примеры правильных ответов парня (учитывай их стиль и логику):\n{_format_learned_examples_block()}\n\n"
         f"Доступные стикеры (выбирай строго по смыслу/настроению):\n{_format_stickers_block()}\n\n"
         f"Сообщение от Ксюши:\n{user_text}\n\n"
         "Дай ответ пачкой коротких сообщений через ||."
@@ -154,7 +190,31 @@ async def make_summary(girl_msg: str, reply_join: str) -> str:
     return (resp.text or "").strip()
 
 
-# Когда ТЫ кидаешь стикер боту — он сохраняет file_id и присваивает смысл
+def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
+    """
+    Распознаёт сообщения владельца вида:
+    - '3: я бы ответил так...' / '#3 ...'
+    - 'я бы ответил так...' / 'надо было ответить...'
+    Возвращает (номер_реплики_или_None, текст_эталонного_ответа) или None, если это обычный текст.
+    """
+    stripped = text.strip()
+    m = re.match(r"^#?(\d+)\s*[:\-]\s*(.+)$", stripped, flags=re.DOTALL)
+    if m:
+        return int(m.group(1)), m.group(2).strip()
+
+    triggers = [
+        r"^(?:я бы ответил(?:\s+бы)?(?:\s+вот)?(?:\s+так)?\s*[:\-—]?\s*)(.+)$",
+        r"^(?:надо было ответить(?:\s+так)?\s*[:\-—]?\s*)(.+)$",
+        r"^(?:лучше ответить(?:\s+так)?\s*[:\-—]?\s*)(.+)$",
+    ]
+    for pat in triggers:
+        tm = re.match(pat, stripped, flags=re.IGNORECASE | re.DOTALL)
+        if tm:
+            return None, tm.group(1).strip()
+
+    return None
+
+
 @dp.message(F.sticker, F.from_user.id == OWNER_ID)
 async def handle_owner_sticker(message: Message):
     file_id = message.sticker.file_id
@@ -166,7 +226,7 @@ async def handle_owner_sticker(message: Message):
     tag = await describe_sticker(message.sticker.emoji)
     key = f"s{len(stickers_db) + 1}"
     stickers_db[key] = {"file_id": file_id, "tag": tag}
-    save_stickers()
+    save_json_file(STICKERS_FILE, stickers_db)
     await message.answer(f"Запомнил как `{key}` → *{tag}* (всего: {len(stickers_db)})", parse_mode="Markdown")
 
 
@@ -175,7 +235,7 @@ async def cmd_status(message: Message):
     count = len(history[GIRLFRIEND_ID])
     await message.answer(
         f"В сети. Модель: {GEMINI_MODEL}. Сообщений в контексте: {count}. "
-        f"Стикеров в базе: {len(stickers_db)}."
+        f"Стикеров: {len(stickers_db)}. Примеров-разборов: {len(learned_examples)}."
     )
 
 
@@ -185,8 +245,20 @@ async def cmd_clear(message: Message):
     await message.answer("Контекст диалога очищен.")
 
 
+@dp.message(Command("examples"), F.from_user.id == OWNER_ID)
+async def cmd_examples(message: Message):
+    if not learned_examples:
+        await message.answer("Сохранённых разборов пока нет.")
+        return
+    lines = []
+    for i, ex in enumerate(learned_examples[-10:], start=max(1, len(learned_examples) - 9)):
+        lines.append(f"{i}. Она: «{ex['her']}» → Ты: «{ex['ideal']}» ({ex['lesson']})")
+    await message.answer("Последние разборы:\n" + "\n".join(lines))
+
+
 @dp.message(F.text)
 async def handle_message(message: Message):
+    global exchange_counter
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
@@ -212,16 +284,56 @@ async def handle_message(message: Message):
             await message.answer_sticker(stickers_db[sticker_key]["file_id"])
             sticker_note = f"\n📎 *Стикер:* {stickers_db[sticker_key]['tag']}"
 
+        exchange_counter += 1
+        ex_id = exchange_counter
+        recent_exchanges.append({"idx": ex_id, "her": user_text, "bot": joined_for_memory})
+
         summary = await make_summary(user_text, joined_for_memory)
         report = (
-            f"💬 *Она написала:*\n{user_text}\n\n"
+            f"💬 *Реплика #{ex_id} — Она написала:*\n{user_text}\n\n"
             f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
-            f"📌 *Суть:* {summary}"
+            f"📌 *Суть:* {summary}\n\n"
+            f"_Правка: напиши `{ex_id}: я бы ответил...` или просто `я бы ответил...`_"
         )
         await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
 
     elif sender_id == OWNER_ID:
-        await message.answer("Бот активен. Кидай стикеры сюда, чтобы я их запомнил. Команды: /status, /clear")
+        parsed = _parse_owner_correction(message.text)
+        if parsed is not None:
+            target_idx, ideal_text = parsed
+            target_item = None
+            if target_idx is not None:
+                for item in recent_exchanges:
+                    if item["idx"] == target_idx:
+                        target_item = item
+                        break
+            else:
+                if recent_exchanges:
+                    target_item = recent_exchanges[-1]
+
+            if not target_item:
+                await message.answer("Не нашёл такую реплику в недавних — проверь номер или сначала пусть будет диалог.")
+                return
+
+            lesson = await extract_lesson(target_item["her"], target_item["bot"], ideal_text)
+            learned_examples.append({
+                "her": target_item["her"],
+                "bot": target_item["bot"],
+                "ideal": ideal_text,
+                "lesson": lesson,
+            })
+            save_json_file(EXAMPLES_FILE, learned_examples)
+            await message.answer(
+                f"Запомнил разбор к #{target_item['idx']} (всего: {len(learned_examples)}).\n"
+                f"Правило: {lesson}"
+            )
+        else:
+            await message.answer(
+                "Бот активен. Кидай стикеры сюда для базы, либо напиши:\n"
+                "`я бы ответил: ...` (или `3: я бы ответил: ...`)\n"
+                "Команды: /status, /clear, /examples",
+                parse_mode="Markdown",
+            )
 
     else:
         await message.answer("Этот бот работает только в приватном режиме.")
@@ -241,7 +353,9 @@ async def start_web_server() -> None:
 
 
 async def main() -> None:
-    load_stickers()
+    global stickers_db, learned_examples
+    stickers_db = load_json_file(STICKERS_FILE, {})
+    learned_examples = load_json_file(EXAMPLES_FILE, [])
     await start_web_server()
     await dp.start_polling(bot)
 
