@@ -264,7 +264,7 @@ GIRLFRIEND_STYLE_PROMPT = """
 - Вы сейчас на расстоянии — парень далеко и не может прямо сейчас обнять вживую. Не пиши дежурное «иди сюда обниму» и не притворяйся, что сидишь рядом в одной комнате.
 - Тёплые и добрые слова пиши по-свойски, живо и искренне — как говорит сам парень, без приторной ванили, без шаблонного ИИ-слащавого тона и без психологии.
 - Всегда внимательно читай, кто именно что сказал: если речь о советах или словах Полины — не путай её с парнем.
-- Если тебе прислали фото, голосовое или файл — реагируй на их реальное содержание живо и естественно, как парень в переписке.
+- Если тебе прислали фото, видео, голосовое или файл — реагируй на их реальное содержание живо и естественно, как парень в переписке.
 
 Жёсткие запреты по словам и повторам:
 - Слово «умочка» (и «умничка») используй ТОЛЬКО когда реально есть повод искренне похвалить за поступок/успех. Строго ЗАПРЕЩЕНО говорить «умочка» с сарказмом, в упрёк, когда она голодная, усталая, болеет, обижена или просит не говорить это слово.
@@ -391,6 +391,21 @@ async def _download_telegram_file(file_id: str, max_bytes: int = MAX_MEDIA_BYTES
     if len(raw) > max_bytes:
         return None, "Файл слишком большой (лимит 10 МБ)."
     return raw, None
+
+
+async def _forward_media_to_owner(message: Message, ex_id: int, label: str, caption_extra: str = "") -> None:
+    fwd_caption = f"{label} (#{ex_id}){f' — {caption_extra}' if caption_extra else ''}"[:1020]
+    try:
+        if message.photo:
+            await message.send_photo(chat_id=OWNER_ID, photo=message.photo[-1].file_id, caption=fwd_caption)
+        elif message.video:
+            await message.send_video(chat_id=OWNER_ID, video=message.video.file_id, caption=fwd_caption)
+        elif message.voice:
+            await message.send_voice(chat_id=OWNER_ID, voice=message.voice.file_id, caption=fwd_caption)
+        elif message.document:
+            await message.send_document(chat_id=OWNER_ID, document=message.document.file_id, caption=fwd_caption)
+    except Exception as e:
+        print(f"Forward media to owner error: {e}")
 
 
 async def describe_sticker(emoji: str | None) -> str:
@@ -698,6 +713,8 @@ async def _process_interlocutor_input(
     memory_label: str,
     media_bytes: bytes | None = None,
     media_mime: str | None = None,
+    forward_media: bool = False,
+    caption_extra: str = "",
 ) -> int:
     global exchange_counter
 
@@ -748,6 +765,10 @@ async def _process_interlocutor_input(
         f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
     )
     await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
+
+    if forward_media:
+        await _forward_media_to_owner(message, ex_id, label, caption_extra=caption_extra)
+
     return new_turns
 
 
@@ -1031,7 +1052,7 @@ async def cmd_confirm_bot_update(message: Message):
         )
 
 
-@dp.message(F.photo | F.voice | F.document)
+@dp.message(F.photo | F.voice | F.video | F.document)
 async def handle_media_message(message: Message):
     global girlfriend_turns_since_sticker, friend_turns_since_sticker
     sender_id = message.from_user.id
@@ -1063,66 +1084,160 @@ async def handle_media_message(message: Message):
     if message.photo:
         photo = message.photo[-1]
         raw_bytes, err = await _download_telegram_file(photo.file_id)
-        if err or raw_bytes is None:
-            await message.answer("не удалось открыть фотку, скинь ещё раз поменьше")
-            return
         mem_desc = f"[Фото]{f': {caption}' if caption else ''}"
-        prompt_desc = (
-            f"Прислала фотографию. Подпись к фото: {caption}"
-            if caption
-            else "Прислала фотографию без подписи. Отреагируй на то, что на ней."
-        )
-        updated_turns = await _process_interlocutor_input(
-            message,
-            sender_id=sender_id,
-            label=label,
-            badge=badge,
-            system_prompt=sys_prompt,
-            turns_since_sticker=turns_now,
-            sticker_cooldown=cooldown,
-            prompt_text=prompt_desc,
-            memory_label=mem_desc,
-            media_bytes=raw_bytes,
-            media_mime="image/jpeg",
-        )
+        if err or raw_bytes is None:
+            prompt_desc = (
+                f"Прислала фотографию (не удалось скачать для анализа). Подпись: {caption or 'нет'}"
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                forward_media=True,
+                caption_extra=caption,
+            )
+        else:
+            prompt_desc = (
+                f"Прислала фотографию. Подпись к фото: {caption}"
+                if caption
+                else "Прислала фотографию без подписи. Отреагируй на то, что на ней."
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                media_bytes=raw_bytes,
+                media_mime="image/jpeg",
+                forward_media=True,
+                caption_extra=caption,
+            )
+
+    elif message.video:
+        video = message.video
+        raw_bytes, err = await _download_telegram_file(video.file_id)
+        dur_str = f" {video.duration}с" if video.duration else ""
+        mem_desc = f"[Видео{dur_str}]{f': {caption}' if caption else ''}"
+        mime = video.mime_type or "video/mp4"
+        if err or raw_bytes is None:
+            prompt_desc = (
+                f"Прислала видео{dur_str} (слишком большое для анализа). Подпись: {caption or 'нет'}"
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                forward_media=True,
+                caption_extra=caption,
+            )
+        else:
+            prompt_desc = (
+                f"Прислала видео{dur_str}. Подпись к видео: {caption}"
+                if caption
+                else f"Прислала видео{dur_str} без подписи. Посмотри видео и отреагируй по делу."
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                media_bytes=raw_bytes,
+                media_mime=mime,
+                forward_media=True,
+                caption_extra=caption,
+            )
+
     elif message.voice:
         voice = message.voice
         raw_bytes, err = await _download_telegram_file(voice.file_id)
-        if err or raw_bytes is None:
-            await message.answer("не прогрузилось голосовое, повтори")
-            return
         mime = voice.mime_type or "audio/ogg"
         mem_desc = f"[Голосовое {voice.duration}с]{f': {caption}' if caption else ''}"
-        prompt_desc = (
-            f"Прислала голосовое сообщение ({voice.duration} сек). Доп. подпись: {caption}"
-            if caption
-            else f"Прислала голосовое сообщение ({voice.duration} сек). Послушай и ответь по смыслу и тону."
-        )
-        updated_turns = await _process_interlocutor_input(
-            message,
-            sender_id=sender_id,
-            label=label,
-            badge=badge,
-            system_prompt=sys_prompt,
-            turns_since_sticker=turns_now,
-            sticker_cooldown=cooldown,
-            prompt_text=prompt_desc,
-            memory_label=mem_desc,
-            media_bytes=raw_bytes,
-            media_mime=mime,
-        )
+        if err or raw_bytes is None:
+            prompt_desc = (
+                f"Прислала голосовое ({voice.duration} сек), но не удалось прогрузить аудио. Подпись: {caption or 'нет'}"
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                forward_media=True,
+                caption_extra=caption,
+            )
+        else:
+            prompt_desc = (
+                f"Прислала голосовое сообщение ({voice.duration} сек). Доп. подпись: {caption}"
+                if caption
+                else f"Прислала голосовое сообщение ({voice.duration} сек). Послушай и ответь по смыслу и тону."
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                media_bytes=raw_bytes,
+                media_mime=mime,
+                forward_media=True,
+                caption_extra=caption,
+            )
+
     else:
         doc = message.document
         fname = doc.file_name or "файл"
         ext = Path(fname).suffix.lower()
         raw_bytes, err = await _download_telegram_file(doc.file_id)
+        mem_desc = f"[Файл {fname}]{f': {caption}' if caption else ''}"
         if err or raw_bytes is None:
-            await message.answer("файл слишком тяжёлый, скинь поменьше или текстом")
-            return
-
-        if ext in TEXT_EXTENSIONS or (doc.mime_type and doc.mime_type.startswith("text/")):
+            prompt_desc = (
+                f"Прислала файл `{fname}` (слишком большой для чтения). Подпись: {caption or 'нет'}"
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                forward_media=True,
+                caption_extra=caption,
+            )
+        elif ext in TEXT_EXTENSIONS or (doc.mime_type and doc.mime_type.startswith("text/")):
             decoded = raw_bytes.decode("utf-8", errors="replace")[:12000]
-            mem_desc = f"[Файл {fname}]{f': {caption}' if caption else ''}"
             prompt_desc = (
                 f"Прислала файл `{fname}`.\n"
                 f"{f'Подпись: {caption}\n' if caption else ''}"
@@ -1138,10 +1253,11 @@ async def handle_media_message(message: Message):
                 sticker_cooldown=cooldown,
                 prompt_text=prompt_desc,
                 memory_label=mem_desc,
+                forward_media=True,
+                caption_extra=caption,
             )
         else:
             mime = doc.mime_type or mimetypes.guess_type(fname)[0] or "application/octet-stream"
-            mem_desc = f"[Файл {fname}]{f': {caption}' if caption else ''}"
             prompt_desc = (
                 f"Прислала файл `{fname}` ({mime}). "
                 f"{f'Подпись: {caption}. ' if caption else ''}"
@@ -1159,6 +1275,8 @@ async def handle_media_message(message: Message):
                 memory_label=mem_desc,
                 media_bytes=raw_bytes,
                 media_mime=mime,
+                forward_media=True,
+                caption_extra=caption,
             )
 
     if sender_id == GIRLFRIEND_ID:
