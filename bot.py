@@ -16,6 +16,9 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 GIRLFRIEND_ID = int(os.environ.get("GIRLFRIEND_ID", "840776996"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "5647144827"))
+# ID подруги Ксюши (Полины) — задаётся в Environment на Render
+GIRLFRIEND_FRIEND_ID = int(os.environ.get("GIRLFRIEND_FRIEND_ID", "0"))
+
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 PORT = int(os.environ.get("PORT", "10000"))
 
@@ -27,6 +30,10 @@ learned_examples: list[dict[str, str]] = []
 
 recent_exchanges: deque[dict] = deque(maxlen=30)
 exchange_counter = 0
+
+# Счётчики для ограничения частоты стикеров
+girlfriend_turns_since_sticker = 99
+friend_turns_since_sticker = 99
 
 
 def load_json_file(path: Path, default):
@@ -45,16 +52,20 @@ def save_json_file(path: Path, data) -> None:
     )
 
 
-STYLE_PROMPT = """
+GIRLFRIEND_STYLE_PROMPT = """
 Ты — цифровой двойник парня (Werden) в личке для его девушки Ксюши (My bliss), когда он занят.
 Она знает, что переписка идёт через бота и всё потом попадает к нему, но общается как в обычной личке.
 
-Правила:
+Словарь и смысл слов парня (НЕ путай значение!):
+- "умочка" и "умничка" — это всегда тёплая похвала и одобрение (аналог "умница"), когда она молодец или сделала что-то хорошее. Никаких других смыслов не придумывай.
+- "да ну тебя" — лёгкое доброе подтрунивание или ворчание без злобы.
+
+Правила речи:
 - Пиши как парень из переписки: коротко, живо, просто, без пафоса и без «иишных» клише.
 - Разбивай мысль на 1-3 коротких сообщения, разделяя их символом || (например: "ну вот\n||ты чего опять\n||рассказывай"). Каждая часть короткая (обычно 1-6 слов), без точек в конце большинства фраз.
 - Обычные смайлики/эмодзи — в меру, по-живому, без спама.
 - Не читай лекций и морали, не веди себя как психолог. Поддерживай, ворчи по-доброму, шути/подкалывай или проявляй заботу по-свойски.
-- Если в списке стикеров есть подходящий по смыслу/настроению к ситуации — в самом конце ответа допиши [STICKER:s1] (подставив нужный код из списка). Если ни один стикер по смыслу не подходит или был уже недавно — не ставь тег.
+- Стикеры используй РЕДКО — только когда эмоция прямо бьёт в цель и реально уместна. Если сомневаешься или уже недавно кидал стикер — не ставь [STICKER:...]. Когда всё же подходит, допиши в конце [STICKER:код].
 
 Примеры реального стиля парня:
 - "А чего ты мне не сообщаешь :("
@@ -69,6 +80,20 @@ STYLE_PROMPT = """
 - "Ну дай мне песенку любимую"
 """
 
+FRIEND_STYLE_PROMPT = """
+Ты — цифровой двойник парня (Werden) в переписке с Полиной — подругой его девушки Ксюши.
+Полина может писать тебе, чтобы по-дружески поболтать, пожаловаться на Ксюшу или рассказать всякие истории/приколы про неё в шутку.
+Ты общаешься с Полиной по-дружески, легко, с юмором и подколами (в шутку, без грубости и без слива серьёзных личных тайн). Она понимает, что ты бот-аватар парня, и всё шуточное про Ксюшу потом дойдёт до него.
+
+Словарь и смысл слов парня:
+- "умочка" и "умничка" — похвала/одобрение ("умница").
+
+Правила речи:
+- Короткие живые реплики в дружеском тоне, можно разбить на 1-2 коротких сообщения через ||.
+- Без пафоса, без «иишных» формулировок и занудства.
+- Стикеры используй ОЧЕНЬ РЕДКО — только если реально в тему шутки. Если не уверен — не ставь [STICKER:...].
+"""
+
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -76,12 +101,12 @@ dp = Dispatcher()
 history: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=14))
 
 
-def _format_history_block(user_id: int) -> str:
+def _format_history_block(user_id: int, other_label: str) -> str:
     if not history[user_id]:
         return "Пока сообщений не было."
     lines = []
     for item in history[user_id]:
-        role = "Ксюша" if item["role"] == "user" else "Werden"
+        role = other_label if item["role"] == "user" else "Werden"
         lines.append(f"{role}: {item['content']}")
     return "\n".join(lines)
 
@@ -99,7 +124,7 @@ def _format_learned_examples_block() -> str:
     lines = []
     for ex in tail:
         lines.append(
-            f"- Она: \"{ex['her']}\" -> Правильно ответить как парень: \"{ex['ideal']}\" "
+            f"- Сообщение: \"{ex['her']}\" -> Правильно ответить как парень: \"{ex['ideal']}\" "
             f"(урок: {ex['lesson']})"
         )
     return "\n".join(lines)
@@ -125,7 +150,7 @@ async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
         model=GEMINI_MODEL,
         contents=(
             "Сформулируй в 1 короткой фразе (до 12 слов) правило стиля парня на основе правки:\n"
-            f"Она сказала: {her_msg}\n"
+            f"Собеседник сказал: {her_msg}\n"
             f"Бот ответил: {bot_reply}\n"
             f"Парень сказал бы так: {ideal_reply}\n"
             "Только само правило, без лишних слов."
@@ -135,47 +160,61 @@ async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
     return (resp.text or "отвечать короче и ближе к живому стилю парня").strip().strip('"')
 
 
-async def generate_raw_reply(user_text: str, user_id: int) -> str:
+async def generate_raw_reply(
+    user_text: str,
+    user_id: int,
+    *,
+    system_prompt: str,
+    other_label: str,
+    allow_sticker: bool,
+) -> str:
+    sticker_block = (
+        f"Доступные стикеры (используй редко, только если прямо в тему):\n{_format_stickers_block()}"
+        if allow_sticker and stickers_db
+        else "Сейчас стикеры не отправляй — тег [STICKER:...] не пиши."
+    )
     prompt = (
-        f"Контекст диалога:\n{_format_history_block(user_id)}\n\n"
-        f"Живые примеры правильных ответов парня (учитывай их стиль и логику):\n{_format_learned_examples_block()}\n\n"
-        f"Доступные стикеры (выбирай строго по смыслу/настроению):\n{_format_stickers_block()}\n\n"
-        f"Сообщение от Ксюши:\n{user_text}\n\n"
+        f"Контекст диалога:\n{_format_history_block(user_id, other_label)}\n\n"
+        f"Живые примеры правильных ответов парня:\n{_format_learned_examples_block()}\n\n"
+        f"{sticker_block}\n\n"
+        f"Сообщение от {other_label}:\n{user_text}\n\n"
         "Дай ответ пачкой коротких сообщений через ||."
     )
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
         config=types.GenerateContentConfig(
-            system_instruction=STYLE_PROMPT,
-            temperature=0.9,
+            system_instruction=system_prompt,
+            temperature=0.85,
             max_output_tokens=180,
         ),
     )
     return (resp.text or "").strip()
 
 
-def _parse_parts(raw: str) -> tuple[list[str], str | None]:
+def _parse_parts(raw: str, allow_sticker: bool) -> tuple[list[str], str | None]:
     chosen_key: str | None = None
     cleaned = raw
 
-    for key in stickers_db:
+    for key in list(stickers_db.keys()):
         token = f"[STICKER:{key}]"
         if token in cleaned:
-            chosen_key = key
+            if allow_sticker and chosen_key is None:
+                chosen_key = key
             cleaned = cleaned.replace(token, "")
 
+    cleaned = re.sub(r"\[STICKER:[^\]]+\]", "", cleaned).strip()
     parts = [p.strip() for p in cleaned.split("||") if p.strip()]
-    if not parts and cleaned.strip():
-        parts = [cleaned.strip()]
+    if not parts and cleaned:
+        parts = [cleaned]
     return parts[:4], chosen_key
 
 
-async def make_summary(girl_msg: str, reply_join: str) -> str:
+async def make_summary(who: str, msg: str, reply_join: str) -> str:
     prompt = (
-        "Сделай короткую выжимку в 1-2 предложениях для парня: что написала девушка, "
+        "Сделай короткую выжимку в 1-2 предложениях для парня: что написал собеседник, "
         "какой настрой и что ответил бот. Без воды.\n\n"
-        f"Она: {girl_msg}\nБот: {reply_join}"
+        f"{who}: {msg}\nБот: {reply_join}"
     )
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
@@ -224,17 +263,21 @@ async def handle_owner_sticker(message: Message):
 
 @dp.message(Command("status"), F.from_user.id == OWNER_ID)
 async def cmd_status(message: Message):
-    count = len(history[GIRLFRIEND_ID])
+    friend_status = str(GIRLFRIEND_FRIEND_ID) if GIRLFRIEND_FRIEND_ID else "не задан"
     await message.answer(
-        f"В сети. Модель: {GEMINI_MODEL}. Сообщений в контексте: {count}. "
-        f"Стикеров: {len(stickers_db)}. Примеров-разборов: {len(learned_examples)}."
+        f"В сети. Модель: {GEMINI_MODEL}.\n"
+        f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
+        f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}.\n"
+        f"ID Полины: {friend_status}"
     )
 
 
 @dp.message(Command("clear"), F.from_user.id == OWNER_ID)
 async def cmd_clear(message: Message):
     history[GIRLFRIEND_ID].clear()
-    await message.answer("Контекст диалога очищен.")
+    if GIRLFRIEND_FRIEND_ID:
+        history[GIRLFRIEND_FRIEND_ID].clear()
+    await message.answer("Контекст диалогов очищен.")
 
 
 @dp.message(Command("examples"), F.from_user.id == OWNER_ID)
@@ -244,7 +287,7 @@ async def cmd_examples(message: Message):
         return
     lines = []
     for i, ex in enumerate(learned_examples[-10:], start=max(1, len(learned_examples) - 9)):
-        lines.append(f"{i}. Она: «{ex['her']}» → Ты: «{ex['ideal']}» ({ex['lesson']})")
+        lines.append(f"{i}. «{ex['her']}» → Ты: «{ex['ideal']}» ({ex['lesson']})")
     await message.answer("Последние разборы:\n" + "\n".join(lines))
 
 
@@ -265,14 +308,21 @@ async def cmd_export(message: Message):
 
 @dp.message(F.text)
 async def handle_message(message: Message):
-    global exchange_counter
+    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
         user_text = message.text
-        raw_reply = await generate_raw_reply(user_text, sender_id)
-        parts, sticker_key = _parse_parts(raw_reply)
-
+        # Стикер — не чаще чем раз в 5 сообщений от Ксюши
+        allow_sticker = girlfriend_turns_since_sticker >= 5
+        raw_reply = await generate_raw_reply(
+            user_text,
+            sender_id,
+            system_prompt=GIRLFRIEND_STYLE_PROMPT,
+            other_label="Ксюша",
+            allow_sticker=allow_sticker,
+        )
+        parts, sticker_key = _parse_parts(raw_reply, allow_sticker=allow_sticker)
         if not parts:
             parts = ["тут я"]
 
@@ -289,15 +339,64 @@ async def handle_message(message: Message):
         if sticker_key and sticker_key in stickers_db:
             await asyncio.sleep(0.6)
             await message.answer_sticker(stickers_db[sticker_key]["file_id"])
+            girlfriend_turns_since_sticker = 0
             sticker_note = f"\n📎 *Стикер:* {stickers_db[sticker_key]['tag']}"
+        else:
+            girlfriend_turns_since_sticker += 1
 
         exchange_counter += 1
         ex_id = exchange_counter
-        recent_exchanges.append({"idx": ex_id, "her": user_text, "bot": joined_for_memory})
+        recent_exchanges.append({"idx": ex_id, "her": f"[Ксюша] {user_text}", "bot": joined_for_memory})
 
-        summary = await make_summary(user_text, joined_for_memory)
+        summary = await make_summary("Ксюша", user_text, joined_for_memory)
         report = (
-            f"💬 *Реплика #{ex_id} — Она написала:*\n{user_text}\n\n"
+            f"💬 *Реплика #{ex_id} — Ксюша написала:*\n{user_text}\n\n"
+            f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
+            f"📌 *Суть:* {summary}\n\n"
+            f"_Правка: напиши `{ex_id}: я бы ответил...` или просто `я бы ответил...`_"
+        )
+        await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
+
+    elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
+        user_text = message.text
+        # У Полины стикеры ещё реже — не чаще раз в 7 сообщений
+        allow_sticker = friend_turns_since_sticker >= 7
+        raw_reply = await generate_raw_reply(
+            user_text,
+            sender_id,
+            system_prompt=FRIEND_STYLE_PROMPT,
+            other_label="Полина",
+            allow_sticker=allow_sticker,
+        )
+        parts, sticker_key = _parse_parts(raw_reply, allow_sticker=allow_sticker)
+        if not parts:
+            parts = ["давай колись, что опять учудила"]
+
+        joined_for_memory = " / ".join(parts)
+        history[sender_id].append({"role": "user", "content": user_text})
+        history[sender_id].append({"role": "assistant", "content": joined_for_memory})
+
+        for idx, part in enumerate(parts):
+            await message.answer(part)
+            if idx < len(parts) - 1:
+                await asyncio.sleep(0.8)
+
+        sticker_note = ""
+        if sticker_key and sticker_key in stickers_db:
+            await asyncio.sleep(0.6)
+            await message.answer_sticker(stickers_db[sticker_key]["file_id"])
+            friend_turns_since_sticker = 0
+            sticker_note = f"\n📎 *Стикер:* {stickers_db[sticker_key]['tag']}"
+        else:
+            friend_turns_since_sticker += 1
+
+        exchange_counter += 1
+        ex_id = exchange_counter
+        recent_exchanges.append({"idx": ex_id, "her": f"[Полина] {user_text}", "bot": joined_for_memory})
+
+        summary = await make_summary("Полина", user_text, joined_for_memory)
+        report = (
+            f"👯‍♀️ *Реплика #{ex_id} — Полина написала:*\n{user_text}\n\n"
             f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
             f"📌 *Суть:* {summary}\n\n"
             f"_Правка: напиши `{ex_id}: я бы ответил...` или просто `я бы ответил...`_"
