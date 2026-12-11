@@ -9,7 +9,12 @@ from collections import defaultdict, deque
 from aiohttp import web, ClientSession
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, BufferedInputFile
+from aiogram.types import (
+    Message,
+    BufferedInputFile,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
 from google import genai
 from google.genai import types
 
@@ -47,6 +52,39 @@ dirty_files: set[str] = set()
 last_dirty_ts: float = 0.0
 sync_lock = asyncio.Lock()
 
+awaiting_bot_code: bool = False
+pending_bot_code: str | None = None
+
+BTN_STATUS = "📊 Статус"
+BTN_RULES = "📜 Правила"
+BTN_STICKERS = "🎭 Стикеры"
+BTN_EXAMPLES = "📝 Разборы"
+BTN_SYNC = "🔄 Синк GitHub"
+BTN_EXPORT = "📥 Экспорт файлов"
+BTN_UPDATE_BOT = "🛠 Обновить bot.py"
+BTN_CLEAR = "🧹 Очистить память"
+BTN_CONFIRM_BOT = "✅ Залить bot.py"
+BTN_CANCEL_BOT = "❌ Отмена"
+
+
+def get_owner_keyboard(confirm_mode: bool = False) -> ReplyKeyboardMarkup:
+    if confirm_mode:
+        return ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text=BTN_CONFIRM_BOT), KeyboardButton(text=BTN_CANCEL_BOT)],
+            ],
+            resize_keyboard=True,
+        )
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_RULES)],
+            [KeyboardButton(text=BTN_STICKERS), KeyboardButton(text=BTN_EXAMPLES)],
+            [KeyboardButton(text=BTN_SYNC), KeyboardButton(text=BTN_EXPORT)],
+            [KeyboardButton(text=BTN_UPDATE_BOT), KeyboardButton(text=BTN_CLEAR)],
+        ],
+        resize_keyboard=True,
+    )
+
 
 def load_json_file(path: Path, default):
     if path.exists():
@@ -67,12 +105,13 @@ def save_json_file(path: Path, data) -> None:
     last_dirty_ts = asyncio.get_running_loop().time()
 
 
-async def _push_single_file_to_github(session: ClientSession, filename: str) -> tuple[bool, str]:
-    file_path = Path(filename)
-    if not file_path.exists():
-        return False, f"{filename}: файл не найден"
-
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{filename}"
+async def _push_bytes_to_github(
+    session: ClientSession,
+    repo_path: str,
+    raw_bytes: bytes,
+    commit_message: str,
+) -> tuple[bool, str]:
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -86,11 +125,11 @@ async def _push_single_file_to_github(session: ClientSession, filename: str) -> 
             sha = info.get("sha")
         elif resp.status not in (404,):
             body = await resp.text()
-            return False, f"{filename}: ошибка GET {resp.status} ({body[:120]})"
+            return False, f"{repo_path}: ошибка GET {resp.status} ({body[:120]})"
 
-    content_b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
+    content_b64 = base64.b64encode(raw_bytes).decode("ascii")
     payload = {
-        "message": f"auto-sync {filename}",
+        "message": commit_message,
         "content": content_b64,
         "branch": GITHUB_BRANCH,
     }
@@ -99,13 +138,24 @@ async def _push_single_file_to_github(session: ClientSession, filename: str) -> 
 
     async with session.put(url, headers=headers, json=payload) as put_resp:
         if put_resp.status in (200, 201):
-            return True, f"{filename}: ок"
+            return True, f"{repo_path}: ок"
         body = await put_resp.text()
-        return False, f"{filename}: ошибка PUT {put_resp.status} ({body[:120]})"
+        return False, f"{repo_path}: ошибка PUT {put_resp.status} ({body[:120]})"
+
+
+async def _push_single_file_to_github(session: ClientSession, filename: str) -> tuple[bool, str]:
+    file_path = Path(filename)
+    if not file_path.exists():
+        return False, f"{filename}: файл не найден"
+    return await _push_bytes_to_github(
+        session,
+        filename,
+        file_path.read_bytes(),
+        f"auto-sync {filename}",
+    )
 
 
 async def sync_dirty_files_to_github(force: bool = False) -> list[str]:
-    global last_dirty_ts
     if not GITHUB_TOKEN or not GITHUB_REPO:
         return []
 
@@ -136,6 +186,20 @@ async def sync_dirty_files_to_github(force: bool = False) -> list[str]:
         return results
 
 
+async def push_new_bot_code_to_github(code_text: str) -> tuple[bool, str]:
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        return False, "GITHUB_TOKEN не задан на Render."
+
+    async with sync_lock:
+        async with ClientSession() as session:
+            return await _push_bytes_to_github(
+                session,
+                "bot.py",
+                code_text.encode("utf-8"),
+                "update bot.py via Telegram",
+            )
+
+
 async def background_github_sync_loop() -> None:
     while True:
         try:
@@ -145,6 +209,28 @@ async def background_github_sync_loop() -> None:
             break
         except Exception as e:
             print(f"GitHub sync loop error: {e}")
+
+
+def _extract_python_code(text: str) -> str:
+    stripped = text.strip()
+    m = re.match(r"^```(?:python|py)?\s*\n(.*?)\n```$", stripped, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return stripped
+
+
+def _validate_python_code(code_text: str) -> tuple[bool, str]:
+    if len(code_text.strip()) < 200:
+        return False, "Код слишком короткий — похоже, он вставился не полностью."
+    if "Dispatcher" not in code_text or "BOT_TOKEN" not in code_text:
+        return False, "В коде не найдены базовые элементы бота (BOT_TOKEN / Dispatcher) — отмена для безопасности."
+    try:
+        compile(code_text, "bot.py", "exec")
+    except SyntaxError as e:
+        return False, f"Синтаксическая ошибка в строке {e.lineno}: {e.msg}"
+    except Exception as e:
+        return False, f"Ошибка проверки кода: {e}"
+    return True, "OK"
 
 
 GIRLFRIEND_STYLE_PROMPT = """
@@ -449,22 +535,68 @@ def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
     return None
 
 
+@dp.message(Command("start", "menu"), F.from_user.id == OWNER_ID)
+async def cmd_menu(message: Message):
+    await message.answer(
+        "Меню управления ботом подключено. Выбирай нужную кнопку снизу:",
+        reply_markup=get_owner_keyboard(),
+    )
+
+
 @dp.message(F.sticker, F.from_user.id == OWNER_ID)
 async def handle_owner_sticker(message: Message):
     file_id = message.sticker.file_id
     for k, v in stickers_db.items():
         if v["file_id"] == file_id:
-            await message.answer(f"Этот стикер уже сохранён как {k}: {v['tag']}")
+            await message.answer(
+                f"Этот стикер уже сохранён как {k}: {v['tag']}",
+                reply_markup=get_owner_keyboard(),
+            )
             return
 
     tag = await describe_sticker(message.sticker.emoji)
     key = f"s{len(stickers_db) + 1}"
     stickers_db[key] = {"file_id": file_id, "tag": tag}
     save_json_file(STICKERS_FILE, stickers_db)
-    await message.answer(f"Запомнил как {key} -> {tag} (всего: {len(stickers_db)})")
+    await message.answer(
+        f"Запомнил как {key} -> {tag} (всего: {len(stickers_db)})",
+        reply_markup=get_owner_keyboard(),
+    )
+
+
+@dp.message(F.document, F.from_user.id == OWNER_ID)
+async def handle_owner_document(message: Message):
+    global awaiting_bot_code, pending_bot_code
+    doc = message.document
+    fname = (doc.file_name or "").lower()
+    if not fname.endswith(".py"):
+        await message.answer(
+            "Если хочешь обновить код бота, пришли файл с расширением .py (например, bot.py).",
+            reply_markup=get_owner_keyboard(),
+        )
+        return
+
+    file_info = await bot.get_file(doc.file_id)
+    downloaded = await bot.download_file(file_info.file_path)
+    code_text = downloaded.read().decode("utf-8", errors="replace")
+
+    ok, msg = _validate_python_code(code_text)
+    if not ok:
+        await message.answer(f"Файл не прошёл проверку: {msg}", reply_markup=get_owner_keyboard())
+        return
+
+    awaiting_bot_code = False
+    pending_bot_code = code_text
+    lines_count = len(code_text.splitlines())
+    await message.answer(
+        f"Код из файла `{doc.file_name}` проверен (синтаксис ОК, {lines_count} строк).\n"
+        "Залить его в ветку main на GitHub для перезапуска бота?",
+        reply_markup=get_owner_keyboard(confirm_mode=True),
+    )
 
 
 @dp.message(Command("status"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_STATUS, F.from_user.id == OWNER_ID)
 async def cmd_status(message: Message):
     friend_status = str(GIRLFRIEND_FRIEND_ID) if GIRLFRIEND_FRIEND_ID else "не задан"
     gh_status = f"{GITHUB_REPO} ({GITHUB_BRANCH})" if GITHUB_TOKEN else "токен не задан"
@@ -474,67 +606,107 @@ async def cmd_status(message: Message):
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
         f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, общих правил: {len(global_rules)}.\n"
         f"ID Полины: {friend_status}\n"
-        f"GitHub: {gh_status} | Ожидают пуша: {pending}"
+        f"GitHub: {gh_status} | Ожидают пуша: {pending}",
+        reply_markup=get_owner_keyboard(),
     )
 
 
 @dp.message(Command("sync"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_SYNC, F.from_user.id == OWNER_ID)
 async def cmd_sync(message: Message):
     if not GITHUB_TOKEN:
-        await message.answer("GITHUB_TOKEN не задан на Render — авто-пуш отключён.")
+        await message.answer(
+            "GITHUB_TOKEN не задан на Render — авто-пуш отключён.",
+            reply_markup=get_owner_keyboard(),
+        )
         return
     if not dirty_files:
-        await message.answer("Все изменения уже синхронизированы с GitHub.")
+        await message.answer(
+            "Все изменения уже синхронизированы с GitHub.",
+            reply_markup=get_owner_keyboard(),
+        )
         return
     res = await sync_dirty_files_to_github(force=True)
-    await message.answer("Результат синка с GitHub:\n" + "\n".join(res))
+    await message.answer(
+        "Результат синка с GitHub:\n" + "\n".join(res),
+        reply_markup=get_owner_keyboard(),
+    )
 
 
 @dp.message(Command("clear"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_CLEAR, F.from_user.id == OWNER_ID)
 async def cmd_clear(message: Message):
     history[GIRLFRIEND_ID].clear()
     if GIRLFRIEND_FRIEND_ID:
         history[GIRLFRIEND_FRIEND_ID].clear()
     owner_chat_history.clear()
-    await message.answer("Контекст диалогов очищен.")
+    await message.answer(
+        "Контекст диалогов очищен (правила и стикеры сохранены).",
+        reply_markup=get_owner_keyboard(),
+    )
 
 
 @dp.message(Command("rules"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_RULES, F.from_user.id == OWNER_ID)
 async def cmd_rules(message: Message):
     if not global_rules:
-        await message.answer("Общих правил пока нет.")
+        await message.answer(
+            "Общих правил пока нет. Напиши мне правило в чат, и я его запомню.",
+            reply_markup=get_owner_keyboard(),
+        )
         return
-    lines = [f"{i + 1}. {r}" for i, r in enumerate(global_rules[-20:])]
-    await message.answer("Общие правила и примеры:\n" + "\n".join(lines))
+    lines = [f"{i + 1}. {r}" for i, r in enumerate(global_rules)]
+    await message.answer(
+        "Общие правила и примеры (удалить: /delrule НОМЕР):\n" + "\n".join(lines[-25:]),
+        reply_markup=get_owner_keyboard(),
+    )
 
 
 @dp.message(Command("delrule"), F.from_user.id == OWNER_ID)
 async def cmd_delrule(message: Message):
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Напиши номер правила: /delrule 2")
+        await message.answer("Напиши номер правила: /delrule 2", reply_markup=get_owner_keyboard())
         return
     idx = int(parts[1]) - 1
     if 0 <= idx < len(global_rules):
         removed = global_rules.pop(idx)
         save_json_file(GLOBAL_RULES_FILE, global_rules)
-        await message.answer(f"Удалил правило: {removed}")
+        await message.answer(f"Удалил правило: {removed}", reply_markup=get_owner_keyboard())
     else:
-        await message.answer("Нет правила с таким номером. Глянь /rules.")
+        await message.answer("Нет правила с таким номером. Нажми «📜 Правила».", reply_markup=get_owner_keyboard())
+
+
+@dp.message(Command("stickers"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_STICKERS, F.from_user.id == OWNER_ID)
+async def cmd_stickers(message: Message):
+    if not stickers_db:
+        await message.answer(
+            "Стикеров пока нет. Просто отправь мне любой стикер в чат — я его запомню.",
+            reply_markup=get_owner_keyboard(),
+        )
+        return
+    lines = [f"• {k}: {v['tag']}" for k, v in stickers_db.items()]
+    await message.answer(
+        f"Сохранённые стикеры ({len(stickers_db)} шт.):\n" + "\n".join(lines),
+        reply_markup=get_owner_keyboard(),
+    )
 
 
 @dp.message(Command("examples"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_EXAMPLES, F.from_user.id == OWNER_ID)
 async def cmd_examples(message: Message):
     if not learned_examples:
-        await message.answer("Сохранённых разборов пока нет.")
+        await message.answer("Сохранённых разборов пока нет.", reply_markup=get_owner_keyboard())
         return
     lines = []
     for i, ex in enumerate(learned_examples[-10:], start=max(1, len(learned_examples) - 9)):
         lines.append(f"{i}. «{ex['her']}» -> Ты: «{ex['ideal']}» ({ex['lesson']})")
-    await message.answer("Последние разборы:\n" + "\n".join(lines))
+    await message.answer("Последние разборы:\n" + "\n".join(lines), reply_markup=get_owner_keyboard())
 
 
 @dp.message(Command("export"), F.from_user.id == OWNER_ID)
+@dp.message(F.text == BTN_EXPORT, F.from_user.id == OWNER_ID)
 async def cmd_export(message: Message):
     stickers_bytes = json.dumps(stickers_db, ensure_ascii=False, indent=2).encode("utf-8")
     await message.answer_document(
@@ -552,12 +724,69 @@ async def cmd_export(message: Message):
     await message.answer_document(
         BufferedInputFile(rules_bytes, filename="global_rules.json"),
         caption=f"Общие правила и примеры ({len(global_rules)} шт.)",
+        reply_markup=get_owner_keyboard(),
     )
+
+
+@dp.message(F.text == BTN_UPDATE_BOT, F.from_user.id == OWNER_ID)
+async def cmd_prepare_bot_update(message: Message):
+    global awaiting_bot_code, pending_bot_code
+    awaiting_bot_code = True
+    pending_bot_code = None
+    await message.answer(
+        "Отправь новый код `bot.py` файлом или сообщением.\n"
+        "Я проверю синтаксис и попрошу подтверждение перед заливкой в GitHub.",
+        reply_markup=get_owner_keyboard(confirm_mode=True),
+    )
+
+
+@dp.message(F.text == BTN_CANCEL_BOT, F.from_user.id == OWNER_ID)
+async def cmd_cancel_bot_update(message: Message):
+    global awaiting_bot_code, pending_bot_code
+    awaiting_bot_code = False
+    pending_bot_code = None
+    await message.answer("Обновление bot.py отменено.", reply_markup=get_owner_keyboard())
+
+
+@dp.message(F.text == BTN_CONFIRM_BOT, F.from_user.id == OWNER_ID)
+async def cmd_confirm_bot_update(message: Message):
+    global awaiting_bot_code, pending_bot_code
+    if not pending_bot_code:
+        awaiting_bot_code = False
+        await message.answer(
+            "Сначала отправь новый код `bot.py` файлом или текстом.",
+            reply_markup=get_owner_keyboard(),
+        )
+        return
+
+    code_to_push = pending_bot_code
+    pending_bot_code = None
+    awaiting_bot_code = False
+
+    await message.answer("Заливаю новый `bot.py` в ветку `main`...", reply_markup=get_owner_keyboard())
+    ok, res_msg = await push_new_bot_code_to_github(code_to_push)
+    if ok:
+        await message.answer(
+            f"Готово ({res_msg}). Render сам подхватит новый `bot.py` из `main` и перезапустит бота через 1-2 минуты.",
+            reply_markup=get_owner_keyboard(),
+        )
+    else:
+        await message.answer(
+            f"Не удалось обновить `bot.py`: {res_msg}",
+            reply_markup=get_owner_keyboard(),
+        )
 
 
 @dp.message(F.text)
 async def handle_message(message: Message):
-    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key
+    global (
+        exchange_counter,
+        girlfriend_turns_since_sticker,
+        friend_turns_since_sticker,
+        last_shown_sticker_key,
+        awaiting_bot_code,
+        pending_bot_code,
+    )
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
@@ -603,7 +832,7 @@ async def handle_message(message: Message):
             f"📌 Суть: {summary}\n\n"
             f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
         )
-        await bot.send_message(chat_id=OWNER_ID, text=report)
+        await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
 
     elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
         user_text = message.text
@@ -648,9 +877,29 @@ async def handle_message(message: Message):
             f"📌 Суть: {summary}\n\n"
             f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или обсуди со мной в чате"
         )
-        await bot.send_message(chat_id=OWNER_ID, text=report)
+        await bot.send_message(chat_id=OWNER_ID, text=report, reply_markup=get_owner_keyboard())
 
     elif sender_id == OWNER_ID:
+        if awaiting_bot_code:
+            code_text = _extract_python_code(message.text)
+            ok, msg = _validate_python_code(code_text)
+            if not ok:
+                await message.answer(
+                    f"Код не прошёл проверку: {msg}\nПришли полный код или нажми «{BTN_CANCEL_BOT}».",
+                    reply_markup=get_owner_keyboard(confirm_mode=True),
+                )
+                return
+
+            awaiting_bot_code = False
+            pending_bot_code = code_text
+            lines_count = len(code_text.splitlines())
+            await message.answer(
+                f"Код проверен (синтаксис ОК, {lines_count} строк).\n"
+                "Залить его в ветку main на GitHub для перезапуска бота?",
+                reply_markup=get_owner_keyboard(confirm_mode=True),
+            )
+            return
+
         try:
             parsed = _parse_owner_correction(message.text)
             if parsed is not None:
@@ -666,7 +915,10 @@ async def handle_message(message: Message):
                         target_item = recent_exchanges[-1]
 
                 if not target_item:
-                    await message.answer("Не нашёл такую реплику в недавних — проверь номер или напиши мне просто так, обсудим.")
+                    await message.answer(
+                        "Не нашёл такую реплику в недавних — проверь номер или напиши мне просто так, обсудим.",
+                        reply_markup=get_owner_keyboard(),
+                    )
                     return
 
                 lesson = await extract_lesson(target_item["her"], target_item["bot"], ideal_text)
@@ -679,7 +931,8 @@ async def handle_message(message: Message):
                 save_json_file(EXAMPLES_FILE, learned_examples)
                 await message.answer(
                     f"Запомнил разбор к #{target_item['idx']} (всего: {len(learned_examples)}).\n"
-                    f"Правило: {lesson}"
+                    f"Правило: {lesson}",
+                    reply_markup=get_owner_keyboard(),
                 )
                 return
 
@@ -701,16 +954,22 @@ async def handle_message(message: Message):
             owner_chat_history.append({"role": "assistant", "content": res["reply"]})
 
             extra = ("\n\n[" + " | ".join(notes) + "]") if notes else ""
-            await message.answer(res["reply"] + extra)
+            await message.answer(res["reply"] + extra, reply_markup=get_owner_keyboard())
 
             if res["send_sticker"] and res["send_sticker"] in stickers_db:
                 s_key = res["send_sticker"]
                 last_shown_sticker_key = s_key
                 await asyncio.sleep(0.3)
                 await message.answer_sticker(stickers_db[s_key]["file_id"])
-                await message.answer(f"Стикер {s_key} (сейчас подписан как: {stickers_db[s_key]['tag']})")
+                await message.answer(
+                    f"Стикер {s_key} (сейчас подписан как: {stickers_db[s_key]['tag']})",
+                    reply_markup=get_owner_keyboard(),
+                )
         except Exception as e:
-            await message.answer(f"Словил сбой при ответе: {type(e).__name__}: {e}")
+            await message.answer(
+                f"Словил сбой при ответе: {type(e).__name__}: {e}",
+                reply_markup=get_owner_keyboard(),
+            )
 
     else:
         await message.answer("Этот бот работает только в приватном режиме.")
