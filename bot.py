@@ -34,6 +34,7 @@ exchange_counter = 0
 
 girlfriend_turns_since_sticker = 99
 friend_turns_since_sticker = 99
+last_shown_sticker_key: str | None = None
 
 
 def load_json_file(path: Path, default):
@@ -59,6 +60,7 @@ GIRLFRIEND_STYLE_PROMPT = """
 Важные реалии:
 - Вы сейчас на расстоянии — парень далеко и не может прямо сейчас обнять вживую. Не пиши дежурное «иди сюда обниму» и не притворяйся, что сидишь рядом в одной комнате.
 - Тёплые и добрые слова пиши по-свойски, живо и искренне — как говорит сам парень, без приторной ванили, без шаблонного ИИ-слащавого тона и без психологии.
+- Всегда внимательно читай, кто именно что сказал: если речь о советах или словах Полины — не путай её с парнем.
 
 Жёсткие запреты по словам и повторам:
 - Слово «умочка» (и «умничка») используй ТОЛЬКО когда реально есть повод искренне похвалить за поступок/успех. Строго ЗАПРЕЩЕНО говорить «умочка» с сарказмом, в упрёк, когда она голодная, усталая, болеет, обижена или просит не говорить это слово.
@@ -99,7 +101,15 @@ FRIEND_STYLE_PROMPT = """
 OWNER_ASSISTANT_PROMPT = """
 Ты — помощник и напарник по настройке бота-аватара Werden. С тобой общается сам владелец бота (Werden).
 Отвечай живо, по делу, по-человечески, без канцелярита и заумностей — как толковый соавтор.
-Помогай разбирать переписки с Ксюшей и Полиной, обсуждать поведение бота, придумывать формулировки и промпты.
+Ты знаешь про базу стикеров бота (ключи s1, s2 и т.д. с их текущими тегами).
+Когда владелец просит прислать/показать стикер из базы (например, чтобы объяснить его значение или проверить описание) — выбери подходящий ключ (например, s1) и в самой последней строке напиши:
+SEND_STICKER: s1
+
+Если владелец объясняет смысл стикера (особенно только что показанного или упомянутого вроде s1) — напиши в последней строке:
+RETAG: <ключ_стикера> | <новое короткое описание 2-5 слов>
+
+Если в сообщении владельца есть установка, правило, пример фразы или промпт для поведения бота с Ксюшей/Полиной — в последней строке напиши:
+RULE: <краткое правило до 20 слов>
 """
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -193,31 +203,16 @@ async def extract_lesson(her_msg: str, bot_reply: str, ideal_reply: str) -> str:
     return (resp.text or "отвечать короче и ближе к живому стилю парня").strip().strip('"')
 
 
-async def extract_rule_from_owner_chat(owner_msg: str) -> str | None:
+async def owner_chat_turn(owner_msg: str) -> dict:
     """
-    Определяет, задаёт ли владелец в свободной беседе инструкцию/пример/промпт по поведению бота
-    в переписках с Ксюшей или Полиной. Если да — возвращает краткое правило для сохранения.
-    Если это просто болтовня, вопрос или обсуждение — возвращает NONE.
+    Возвращает словарь:
+    {
+      "reply": str,
+      "rule": str | None,
+      "send_sticker": str | None,
+      "retag": tuple[str, str] | None
+    }
     """
-    resp = await client.aio.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=(
-            "Проанализируй сообщение владельца бота (парня). Он общается с ботом в свободной форме.\n"
-            "Реши: даёт ли он здесь установку, правило, пример фразы или промпт о том, КАК боту стоит "
-            "вести себя, говорить, шутить, реагировать или общаться с Ксюшей / Полиной?\n"
-            "Если ДА — сформулируй это в 1 краткое чёткое правило (до 20 слов), сохранив примеры/слова автора.\n"
-            "Если это просто вопрос, обсуждение, шутка или болтовня без инструкции для поведения бота — напиши строго: NONE\n\n"
-            f"Сообщение владельца:\n{owner_msg}"
-        ),
-        config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=80),
-    )
-    out = (resp.text or "").strip().strip('"')
-    if not out or out.upper() == "NONE":
-        return None
-    return out
-
-
-async def generate_owner_assistant_reply(owner_msg: str) -> str:
     recent_ex_lines = []
     for item in list(recent_exchanges)[-6:]:
         recent_ex_lines.append(f"#{item['idx']} {item['her']} -> Бот: {item['bot']}")
@@ -225,9 +220,17 @@ async def generate_owner_assistant_reply(owner_msg: str) -> str:
 
     prompt = (
         f"Контекст вашей беседы:\n{_format_owner_chat_block()}\n\n"
+        f"Сохранённые стикеры в базе ({len(stickers_db)} шт.):\n{_format_stickers_block()}\n"
+        f"Последний показанный владельцу стикер: {last_shown_sticker_key or 'нет'}\n\n"
         f"Текущие общие правила бота:\n{_format_global_rules_block()}\n\n"
         f"Последние реплики в диалогах:\n{recent_ex_block}\n\n"
-        f"Сообщение владельца:\n{owner_msg}"
+        f"Сообщение владельца:\n{owner_msg}\n\n"
+        "Ответь владельцу как живой напарник.\n"
+        "При необходимости в конце ответа можно добавить служебные строки (каждая с новой строки):\n"
+        "- SEND_STICKER: <ключ из базы, например s1>\n"
+        "- RETAG: <ключ> | <новое описание 2-5 слов>\n"
+        "- RULE: <краткое правило до 20 слов>\n"
+        "Если служебные действия не нужны — не пиши эти строки."
     )
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
@@ -235,10 +238,42 @@ async def generate_owner_assistant_reply(owner_msg: str) -> str:
         config=types.GenerateContentConfig(
             system_instruction=OWNER_ASSISTANT_PROMPT,
             temperature=0.75,
-            max_output_tokens=320,
+            max_output_tokens=360,
         ),
     )
-    return (resp.text or "Понял, записал на ус.").strip()
+    raw = (resp.text or "").strip()
+    if not raw:
+        return {"reply": "На связи, слышу тебя.", "rule": None, "send_sticker": None, "retag": None}
+
+    rule: str | None = None
+    send_sticker: str | None = None
+    retag: tuple[str, str] | None = None
+    kept_lines: list[str] = []
+
+    for line in raw.splitlines():
+        s = line.strip()
+        m_rule = re.match(r"^RULE\s*:\s*(.+)$", s, flags=re.IGNORECASE)
+        m_sticker = re.match(r"^SEND_STICKER\s*:\s*([A-Za-z0-9_-]+)$", s, flags=re.IGNORECASE)
+        m_retag = re.match(r"^RETAG\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
+
+        if m_rule:
+            candidate = m_rule.group(1).strip().strip('"')
+            if candidate and candidate.upper() != "NONE":
+                rule = candidate
+        elif m_sticker:
+            key = m_sticker.group(1).strip()
+            if key in stickers_db:
+                send_sticker = key
+        elif m_retag:
+            key = m_retag.group(1).strip()
+            new_tag = m_retag.group(2).strip().strip('"')
+            if key in stickers_db and new_tag:
+                retag = (key, new_tag)
+        else:
+            kept_lines.append(line)
+
+    reply_text = "\n".join(kept_lines).strip() or "Понял тебя."
+    return {"reply": reply_text, "rule": rule, "send_sticker": send_sticker, "retag": retag}
 
 
 async def generate_raw_reply(
@@ -334,14 +369,14 @@ async def handle_owner_sticker(message: Message):
     file_id = message.sticker.file_id
     for k, v in stickers_db.items():
         if v["file_id"] == file_id:
-            await message.answer(f"Этот стикер уже сохранён как `{k}`: *{v['tag']}*", parse_mode="Markdown")
+            await message.answer(f"Этот стикер уже сохранён как {k}: {v['tag']}")
             return
 
     tag = await describe_sticker(message.sticker.emoji)
     key = f"s{len(stickers_db) + 1}"
     stickers_db[key] = {"file_id": file_id, "tag": tag}
     save_json_file(STICKERS_FILE, stickers_db)
-    await message.answer(f"Запомнил как `{key}` → *{tag}* (всего: {len(stickers_db)})", parse_mode="Markdown")
+    await message.answer(f"Запомнил как {key} -> {tag} (всего: {len(stickers_db)})")
 
 
 @dp.message(Command("status"), F.from_user.id == OWNER_ID)
@@ -377,7 +412,7 @@ async def cmd_rules(message: Message):
 async def cmd_delrule(message: Message):
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Напиши номер правила: `/delrule 2`", parse_mode="Markdown")
+        await message.answer("Напиши номер правила: /delrule 2")
         return
     idx = int(parts[1]) - 1
     if 0 <= idx < len(global_rules):
@@ -385,7 +420,7 @@ async def cmd_delrule(message: Message):
         save_json_file(GLOBAL_RULES_FILE, global_rules)
         await message.answer(f"Удалил правило: {removed}")
     else:
-        await message.answer("Нет правила с таким номером. Глянь `/rules`.", parse_mode="Markdown")
+        await message.answer("Нет правила с таким номером. Глянь /rules.")
 
 
 @dp.message(Command("examples"), F.from_user.id == OWNER_ID)
@@ -395,7 +430,7 @@ async def cmd_examples(message: Message):
         return
     lines = []
     for i, ex in enumerate(learned_examples[-10:], start=max(1, len(learned_examples) - 9)):
-        lines.append(f"{i}. «{ex['her']}» → Ты: «{ex['ideal']}» ({ex['lesson']})")
+        lines.append(f"{i}. «{ex['her']}» -> Ты: «{ex['ideal']}» ({ex['lesson']})")
     await message.answer("Последние разборы:\n" + "\n".join(lines))
 
 
@@ -422,7 +457,7 @@ async def cmd_export(message: Message):
 
 @dp.message(F.text)
 async def handle_message(message: Message):
-    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker
+    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
@@ -453,7 +488,7 @@ async def handle_message(message: Message):
             await asyncio.sleep(0.6)
             await message.answer_sticker(stickers_db[sticker_key]["file_id"])
             girlfriend_turns_since_sticker = 0
-            sticker_note = f"\n📎 *Стикер:* {stickers_db[sticker_key]['tag']}"
+            sticker_note = f"\n📎 Стикер: {stickers_db[sticker_key]['tag']}"
         else:
             girlfriend_turns_since_sticker += 1
 
@@ -463,12 +498,12 @@ async def handle_message(message: Message):
 
         summary = await make_summary("Ксюша", user_text, joined_for_memory)
         report = (
-            f"💬 *Реплика #{ex_id} — Ксюша написала:*\n{user_text}\n\n"
-            f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
-            f"📌 *Суть:* {summary}\n\n"
-            f"_Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме_"
+            f"💬 Реплика #{ex_id} — Ксюша написала:\n{user_text}\n\n"
+            f"🤖 Бот ответил:\n{joined_for_memory}{sticker_note}\n\n"
+            f"📌 Суть: {summary}\n\n"
+            f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
         )
-        await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
+        await bot.send_message(chat_id=OWNER_ID, text=report)
 
     elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
         user_text = message.text
@@ -498,7 +533,7 @@ async def handle_message(message: Message):
             await asyncio.sleep(0.6)
             await message.answer_sticker(stickers_db[sticker_key]["file_id"])
             friend_turns_since_sticker = 0
-            sticker_note = f"\n📎 *Стикер:* {stickers_db[sticker_key]['tag']}"
+            sticker_note = f"\n📎 Стикер: {stickers_db[sticker_key]['tag']}"
         else:
             friend_turns_since_sticker += 1
 
@@ -508,58 +543,74 @@ async def handle_message(message: Message):
 
         summary = await make_summary("Полина", user_text, joined_for_memory)
         report = (
-            f"👯‍♀️ *Реплика #{ex_id} — Полина написала:*\n{user_text}\n\n"
-            f"🤖 *Бот ответил:*\n{joined_for_memory}{sticker_note}\n\n"
-            f"📌 *Суть:* {summary}\n\n"
-            f"_Разбор реплики: напиши `{ex_id}: я бы ответил...` или обсуди со мной в чате_"
+            f"👯‍♀️ Реплика #{ex_id} — Полина написала:\n{user_text}\n\n"
+            f"🤖 Бот ответил:\n{joined_for_memory}{sticker_note}\n\n"
+            f"📌 Суть: {summary}\n\n"
+            f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или обсуди со мной в чате"
         )
-        await bot.send_message(chat_id=OWNER_ID, text=report, parse_mode="Markdown")
+        await bot.send_message(chat_id=OWNER_ID, text=report)
 
     elif sender_id == OWNER_ID:
-        parsed = _parse_owner_correction(message.text)
-        if parsed is not None:
-            target_idx, ideal_text = parsed
-            target_item = None
-            if target_idx is not None:
-                for item in recent_exchanges:
-                    if item["idx"] == target_idx:
-                        target_item = item
-                        break
-            else:
-                if recent_exchanges:
-                    target_item = recent_exchanges[-1]
+        try:
+            parsed = _parse_owner_correction(message.text)
+            if parsed is not None:
+                target_idx, ideal_text = parsed
+                target_item = None
+                if target_idx is not None:
+                    for item in recent_exchanges:
+                        if item["idx"] == target_idx:
+                            target_item = item
+                            break
+                else:
+                    if recent_exchanges:
+                        target_item = recent_exchanges[-1]
 
-            if not target_item:
-                await message.answer("Не нашёл такую реплику в недавних — проверь номер или напиши мне просто так, обсудим.")
+                if not target_item:
+                    await message.answer("Не нашёл такую реплику в недавних — проверь номер или напиши мне просто так, обсудим.")
+                    return
+
+                lesson = await extract_lesson(target_item["her"], target_item["bot"], ideal_text)
+                learned_examples.append({
+                    "her": target_item["her"],
+                    "bot": target_item["bot"],
+                    "ideal": ideal_text,
+                    "lesson": lesson,
+                })
+                save_json_file(EXAMPLES_FILE, learned_examples)
+                await message.answer(
+                    f"Запомнил разбор к #{target_item['idx']} (всего: {len(learned_examples)}).\n"
+                    f"Правило: {lesson}"
+                )
                 return
 
-            lesson = await extract_lesson(target_item["her"], target_item["bot"], ideal_text)
-            learned_examples.append({
-                "her": target_item["her"],
-                "bot": target_item["bot"],
-                "ideal": ideal_text,
-                "lesson": lesson,
-            })
-            save_json_file(EXAMPLES_FILE, learned_examples)
-            await message.answer(
-                f"Запомнил разбор к #{target_item['idx']} (всего: {len(learned_examples)}).\n"
-                f"Правило: {lesson}"
-            )
-            return
+            res = await owner_chat_turn(message.text)
+            notes: list[str] = []
 
-        # Обычная беседа с владельцем: отвечаем как собеседник и при необходимости фиксируем установку/промпт
-        extracted_rule = await extract_rule_from_owner_chat(message.text)
-        saved_note = ""
-        if extracted_rule:
-            global_rules.append(extracted_rule)
-            save_json_file(GLOBAL_RULES_FILE, global_rules)
-            saved_note = f"\n\n✅ *Зафиксировал в правила (#{len(global_rules)}):* {extracted_rule}"
+            if res["retag"]:
+                r_key, r_tag = res["retag"]
+                stickers_db[r_key]["tag"] = r_tag
+                save_json_file(STICKERS_FILE, stickers_db)
+                notes.append(f"Обновил стикер {r_key} -> {r_tag}")
 
-        assistant_reply = await generate_owner_assistant_reply(message.text)
-        owner_chat_history.append({"role": "user", "content": message.text})
-        owner_chat_history.append({"role": "assistant", "content": assistant_reply})
+            if res["rule"]:
+                global_rules.append(res["rule"])
+                save_json_file(GLOBAL_RULES_FILE, global_rules)
+                notes.append(f"Зафиксировал правило #{len(global_rules)}: {res['rule']}")
 
-        await message.answer(assistant_reply + saved_note, parse_mode="Markdown")
+            owner_chat_history.append({"role": "user", "content": message.text})
+            owner_chat_history.append({"role": "assistant", "content": res["reply"]})
+
+            extra = ("\n\n[" + " | ".join(notes) + "]") if notes else ""
+            await message.answer(res["reply"] + extra)
+
+            if res["send_sticker"] and res["send_sticker"] in stickers_db:
+                s_key = res["send_sticker"]
+                last_shown_sticker_key = s_key
+                await asyncio.sleep(0.3)
+                await message.answer_sticker(stickers_db[s_key]["file_id"])
+                await message.answer(f"Стикер {s_key} (сейчас подписан как: {stickers_db[s_key]['tag']})")
+        except Exception as e:
+            await message.answer(f"Словил сбой при ответе: {type(e).__name__}: {e}")
 
     else:
         await message.answer("Этот бот работает только в приватном режиме.")
