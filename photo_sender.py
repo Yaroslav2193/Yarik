@@ -1,23 +1,16 @@
-import logging
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 
-logger = logging.getLogger(__name__)
 
-
-async def send_photo(bot: Bot, chat_id: int, photo_url: str, caption: str = None) -> bool:
-    """
-    Отправляет фото пользователю в Telegram.
-    
-    :генератор: Bot экземпляр aiogram
-    :param chat_id: ID чата пользователя
-    :param photo_url: Ссылка или file_id фотографии
-    :param caption: Подпись к фото (опционально)
-    :return: True в случае успеха, False в случае ошибки
-    """
+async def send_photo_by_id(bot: Bot, chat_id: int | str, photo_file_id: str, caption: str | None = None) -> bool:
+    """Асинхронно отправляет фото по file_id через aiogram Bot."""
     try:
-        await bot.send_photo(chat_id=chat_id, photo=photo_url, caption=caption)
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=photo_file_id,
+            caption=caption,
+        )
         return True
     except TelegramAPIError as e:
-        logger.error(f"Не удалось отправить фото пользователю {chat_id}: {e}")
+        print(f"Ошибка при отправке фото в чат {chat_id}: {e}")
         return False
