@@ -19,6 +19,7 @@ from aiogram.types import (
 )
 from google import genai
 from google.genai import types
+from photo_sender import send_photo_by_id
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -426,17 +427,22 @@ async def background_keepalive_loop() -> None:
 
 def _extract_python_code(text: str) -> str:
     stripped = text.strip()
-    m = re.match(r"^```(?:python|py)?\s*\n(.*?)\n```$", stripped, flags=re.DOTALL | re.IGNORECASE)
-    if m:
-        return m.group(1)
-    return stripped
+    stripped = re.sub(r"^```(?:python|py)?\s*\n", "", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"\n```\s*$", "", stripped)
+    lines = stripped.splitlines()
+    valid_starts = ("import ", "from ", "def ", "async def ", "class ", "@", "#", '"""', "'''")
+    for idx, line in enumerate(lines):
+        s = line.lstrip()
+        if not s:
+            continue
+        if s.startswith(valid_starts) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*[:=]", s):
+            return "\n".join(lines[idx:]).strip()
+    return stripped.strip()
 
 
 def _validate_python_code(code_text: str, *, full_bot: bool = True) -> tuple[bool, str]:
-    if len(code_text.strip()) < (200 if full_bot else 15):
+    if len(code_text.strip()) < (300 if full_bot else 15):
         return False, "Код слишком короткий — похоже, он вставился не полностью."
-    if full_bot and ("Dispatcher" not in code_text or "BOT_TOKEN" not in code_text):
-        return False, "В коде не найдены базовые элементы бота (BOT_TOKEN / Dispatcher) — отмена для безопасности."
     try:
         compile(code_text, "generated_code.py", "exec")
     except SyntaxError as e:
@@ -447,44 +453,38 @@ def _validate_python_code(code_text: str, *, full_bot: bool = True) -> tuple[boo
 
 
 async def generate_code_for_github(task_text: str) -> tuple[str, str]:
-    """
-    Возвращает (repo_path, generated_code).
-    Если пользователь просит вшить/обновить bot.py или не указал другой .py файл —
-    генерирует полный рабочий bot.py с запрошенным блоком/фичей.
-    """
+    file_match = re.search(r"\b([a-zA-Z0-9_-]+\.py)\b", task_text)
+    explicit_file = file_match.group(1) if file_match else None
+
+    if explicit_file and explicit_file != "bot.py":
+        prompt = (
+            f"Напиши готовый Python-модуль `{explicit_file}` по задаче: {task_text}\n"
+            "Верни ТОЛЬКО чистый Python-код без пояснений и без markdown-оформления."
+        )
+        resp = await client.aio.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=4096),
+        )
+        return explicit_file, _extract_python_code(resp.text or "")
+
     current_bot_path = Path("bot.py")
     current_source = current_bot_path.read_text(encoding="utf-8") if current_bot_path.exists() else ""
 
-    file_match = re.search(r"\b([a-zA-Z0-9_-]+\.py)\b", task_text)
-    requested_file = file_match.group(1) if file_match else "bot.py"
-    target_path = requested_file if requested_file != "bot.py" and "bot.py" not in task_text.lower() else "bot.py"
-
-    if target_path == "bot.py":
-        prompt = (
-            "Ты — Python-разработчик. Обнови текущий bot.py согласно задаче владельца.\n"
-            "Сохрани всю существующую логику и не вырезай рабочие обработчики без причины.\n"
-            "Верни ТОЛЬКО готовый Python-код для bot.py без лишних пояснений до или после кода.\n\n"
-            f"Задача: {task_text}\n\n"
-            f"Текущий bot.py:\n```python\n{current_source}\n```"
-        )
-    else:
-        prompt = (
-            "Ты — Python-разработчик. Напиши чистый, готовый к запуску модуль/блок кода на Python "
-            f"для файла `{target_path}` согласно задаче владельца.\n"
-            "Верни ТОЛЬКО готовый Python-код без лишних пояснений.\n\n"
-            f"Задача: {task_text}"
-        )
-
+    prompt = (
+        "Тебе нужно вшить новую логику в существующий bot.py.\n"
+        "1. Найди подходящие места в текущем bot.py (импорты, хендлеры, функции) и встрой туда нужный блок.\n"
+        "2. Не удаляй и не ломай существующий код.\n"
+        "3. Начни ответ СТРОГО с первой строки валидного Python-кода (например, `import os`), без текста до и без ```.\n\n"
+        f"Задача: {task_text}\n\n"
+        f"Текущий bot.py:\n{current_source}"
+    )
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.35,
-            max_output_tokens=8192,
-        ),
+        config=types.GenerateContentConfig(temperature=0.25, max_output_tokens=8192),
     )
-    code = _extract_python_code(resp.text or "")
-    return target_path, code
+    return "bot.py", _extract_python_code(resp.text or "")
 
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -1432,11 +1432,8 @@ async def cmd_prepare_ai_code(message: Message):
     awaiting_bot_code = False
     pending_bot_code = None
     await message.answer(
-        "Напиши, какой код или фичу сгенерировать и куда залить на GitHub.\n"
-        "Например:\n"
-        "• «Вшей в bot.py блок сравнения звёзд с Ксюшей»\n"
-        "• «Напиши отдельный файл stars_utils.py для подсчёта звёзд»\n\n"
-        "Я соберу код, проверю синтаксис и дам кнопку для заливки на GitHub.",
+        "Напиши, какой блок или фичу вшить в бота — я сам найду место в коде, соберу, проверю синтаксис и дам кнопку для заливки на GitHub.\n"
+        "Либо укажи имя нового файла (например, `stars_utils.py`), если нужен отдельный модуль.",
         reply_markup=get_owner_keyboard(confirm_mode=True),
     )
 
@@ -1508,8 +1505,62 @@ async def cmd_confirm_bot_update(message: Message):
 
 @dp.message(F.photo | F.voice | F.video | F.document)
 async def handle_media_message(message: Message):
-    global girlfriend_turns_since_sticker, friend_turns_since_sticker
+    global girlfriend_turns_since_sticker, friend_turns_since_sticker, exchange_counter
     sender_id = message.from_user.id
+
+    if sender_id == OWNER_ID:
+        if message.photo:
+            caption_raw = (message.caption or "").strip()
+            target_id = (
+                GIRLFRIEND_FRIEND_ID
+                if (GIRLFRIEND_FRIEND_ID and "полин" in caption_raw.lower())
+                else GIRLFRIEND_ID
+            )
+            target_name = "Полине" if target_id == GIRLFRIEND_FRIEND_ID else "Ксюше"
+
+            cleaned_caption = re.sub(
+                r"^(?:отправь|скинь|перешли)\s+(?:ксюше|полине)?\s*(?:фото|фотку|картинку)?\s*[:\-—]?\s*",
+                "",
+                caption_raw,
+                flags=re.IGNORECASE,
+            ).strip()
+
+            photo_id = message.photo[-1].file_id
+            ok = await send_photo_by_id(
+                bot=bot,
+                chat_id=target_id,
+                photo_file_id=photo_id,
+                caption=cleaned_caption or None,
+            )
+
+            if ok:
+                history[target_id].append({
+                    "role": "assistant",
+                    "content": f"[Фото от Werden]{f': {cleaned_caption}' if cleaned_caption else ''}",
+                    "media": {"type": "photo", "file_id": photo_id},
+                })
+                exchange_counter += 1
+                recent_exchanges.append({
+                    "idx": exchange_counter,
+                    "her": f"[Фото от Werden -> {target_name}]",
+                    "bot": cleaned_caption or "[фото]",
+                })
+                await message.answer(
+                    f"Отправил фото {target_name}" + (f" с подписью: {cleaned_caption}" if cleaned_caption else "."),
+                    reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+                )
+            else:
+                await message.answer(
+                    f"Не удалось отправить фото {target_name}.",
+                    reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+                )
+            return
+
+        await message.answer(
+            "Если хочешь обновить код бота — пришли файл `.py`, стикер — запомню как стикер.",
+            reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+        )
+        return
 
     if sender_id == GIRLFRIEND_ID:
         label = "Ксюша"
@@ -1523,12 +1574,6 @@ async def handle_media_message(message: Message):
         sys_prompt = FRIEND_STYLE_PROMPT
         turns_now = friend_turns_since_sticker
         cooldown = 12
-    elif sender_id == OWNER_ID:
-        await message.answer(
-            "Если хочешь обновить код бота — пришли файл `.py`, стикер — запомню как стикер.",
-            reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
-        )
-        return
     else:
         await message.answer("Этот бот работает только в приватном режиме.")
         return
