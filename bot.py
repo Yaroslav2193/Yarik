@@ -82,7 +82,9 @@ last_dirty_ts: float = 0.0
 sync_lock = asyncio.Lock()
 
 awaiting_bot_code: bool = False
+awaiting_ai_code_task: bool = False
 pending_bot_code: str | None = None
+pending_target_repo_path: str = "bot.py"
 
 # Режим прямого входа в чат от лица бота: None | "girlfriend" | "friend"
 active_impersonate_target: str | None = None
@@ -202,9 +204,10 @@ BTN_EXAMPLES = "📝 Разборы"
 BTN_SYNC = "🔄 Синк GitHub"
 BTN_EXPORT = "📥 Экспорт файлов"
 BTN_UPDATE_BOT = "🛠 Обновить bot.py"
+BTN_AI_CODE = "💻 Код в GitHub"
 BTN_CLEAR = "🧹 Очистить память"
 BTN_AUTOPING = "🔔 Авто-пинг"
-BTN_CONFIRM_BOT = "✅ Залить bot.py"
+BTN_CONFIRM_BOT = "✅ Залить на GitHub"
 BTN_CANCEL_BOT = "❌ Отмена"
 
 BTN_CHAT_GIRLFRIEND = "💬 Диалог с Ксюшей"
@@ -231,11 +234,11 @@ def get_owner_keyboard(confirm_mode: bool = False, chat_mode: bool = False) -> R
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_CHAT_GIRLFRIEND), KeyboardButton(text=BTN_CHAT_FRIEND)],
+            [KeyboardButton(text=BTN_AI_CODE), KeyboardButton(text=BTN_UPDATE_BOT)],
             [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_AUTOPING)],
             [KeyboardButton(text=BTN_RULES), KeyboardButton(text=BTN_STICKERS)],
             [KeyboardButton(text=BTN_EXAMPLES), KeyboardButton(text=BTN_SYNC)],
-            [KeyboardButton(text=BTN_EXPORT), KeyboardButton(text=BTN_UPDATE_BOT)],
-            [KeyboardButton(text=BTN_CLEAR)],
+            [KeyboardButton(text=BTN_EXPORT), KeyboardButton(text=BTN_CLEAR)],
         ],
         resize_keyboard=True,
     )
@@ -378,17 +381,18 @@ async def sync_dirty_files_to_github(force: bool = False) -> list[str]:
         return results
 
 
-async def push_new_bot_code_to_github(code_text: str) -> tuple[bool, str]:
+async def push_code_to_github(code_text: str, repo_path: str = "bot.py") -> tuple[bool, str]:
     if not GITHUB_TOKEN or not GITHUB_REPO:
         return False, "GITHUB_TOKEN не задан на Render."
 
+    clean_path = repo_path.strip().lstrip("/") or "bot.py"
     async with sync_lock:
         async with ClientSession() as session:
             return await _push_bytes_to_github(
                 session,
-                "bot.py",
+                clean_path,
                 code_text.encode("utf-8"),
-                "update bot.py via Telegram",
+                f"update {clean_path} via Telegram bot",
             )
 
 
@@ -428,18 +432,59 @@ def _extract_python_code(text: str) -> str:
     return stripped
 
 
-def _validate_python_code(code_text: str) -> tuple[bool, str]:
-    if len(code_text.strip()) < 200:
+def _validate_python_code(code_text: str, *, full_bot: bool = True) -> tuple[bool, str]:
+    if len(code_text.strip()) < (200 if full_bot else 15):
         return False, "Код слишком короткий — похоже, он вставился не полностью."
-    if "Dispatcher" not in code_text or "BOT_TOKEN" not in code_text:
+    if full_bot and ("Dispatcher" not in code_text or "BOT_TOKEN" not in code_text):
         return False, "В коде не найдены базовые элементы бота (BOT_TOKEN / Dispatcher) — отмена для безопасности."
     try:
-        compile(code_text, "bot.py", "exec")
+        compile(code_text, "generated_code.py", "exec")
     except SyntaxError as e:
         return False, f"Синтаксическая ошибка в строке {e.lineno}: {e.msg}"
     except Exception as e:
         return False, f"Ошибка проверки кода: {e}"
     return True, "OK"
+
+
+async def generate_code_for_github(task_text: str) -> tuple[str, str]:
+    """
+    Возвращает (repo_path, generated_code).
+    Если пользователь просит вшить/обновить bot.py или не указал другой .py файл —
+    генерирует полный рабочий bot.py с запрошенным блоком/фичей.
+    """
+    current_bot_path = Path("bot.py")
+    current_source = current_bot_path.read_text(encoding="utf-8") if current_bot_path.exists() else ""
+
+    file_match = re.search(r"\b([a-zA-Z0-9_-]+\.py)\b", task_text)
+    requested_file = file_match.group(1) if file_match else "bot.py"
+    target_path = requested_file if requested_file != "bot.py" and "bot.py" not in task_text.lower() else "bot.py"
+
+    if target_path == "bot.py":
+        prompt = (
+            "Ты — Python-разработчик. Обнови текущий bot.py согласно задаче владельца.\n"
+            "Сохрани всю существующую логику и не вырезай рабочие обработчики без причины.\n"
+            "Верни ТОЛЬКО готовый Python-код для bot.py без лишних пояснений до или после кода.\n\n"
+            f"Задача: {task_text}\n\n"
+            f"Текущий bot.py:\n```python\n{current_source}\n```"
+        )
+    else:
+        prompt = (
+            "Ты — Python-разработчик. Напиши чистый, готовый к запуску модуль/блок кода на Python "
+            f"для файла `{target_path}` согласно задаче владельца.\n"
+            "Верни ТОЛЬКО готовый Python-код без лишних пояснений.\n\n"
+            f"Задача: {task_text}"
+        )
+
+    resp = await client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.35,
+            max_output_tokens=8192,
+        ),
+    )
+    code = _extract_python_code(resp.text or "")
+    return target_path, code
 
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -1111,8 +1156,11 @@ def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
 
 @dp.message(Command("start", "menu"), F.from_user.id == OWNER_ID)
 async def cmd_menu(message: Message):
-    global active_impersonate_target
+    global active_impersonate_target, awaiting_bot_code, awaiting_ai_code_task, pending_bot_code
     active_impersonate_target = None
+    awaiting_bot_code = False
+    awaiting_ai_code_task = False
+    pending_bot_code = None
     await message.answer(
         "Меню управления ботом подключено. Выбирай нужную кнопку снизу:",
         reply_markup=get_owner_keyboard(),
@@ -1203,7 +1251,7 @@ async def handle_owner_sticker(message: Message):
 
 @dp.message(F.document, F.from_user.id == OWNER_ID)
 async def handle_owner_document(message: Message):
-    global awaiting_bot_code, pending_bot_code
+    global awaiting_bot_code, awaiting_ai_code_task, pending_bot_code, pending_target_repo_path
     doc = message.document
     fname = (doc.file_name or "").lower()
     if not fname.endswith(".py"):
@@ -1219,17 +1267,19 @@ async def handle_owner_document(message: Message):
         return
 
     code_text = raw_bytes.decode("utf-8", errors="replace")
-    ok, msg = _validate_python_code(code_text)
+    ok, msg = _validate_python_code(code_text, full_bot=True)
     if not ok:
         await message.answer(f"Файл не прошёл проверку: {msg}", reply_markup=get_owner_keyboard())
         return
 
     awaiting_bot_code = False
+    awaiting_ai_code_task = False
     pending_bot_code = code_text
+    pending_target_repo_path = "bot.py"
     lines_count = len(code_text.splitlines())
     await message.answer(
         f"Код из файла `{doc.file_name}` проверен (синтаксис ОК, {lines_count} строк).\n"
-        "Залить его в ветку main на GitHub для перезапуска бота?",
+        "Залить его в `bot.py` (ветка `main`) на GitHub?",
         reply_markup=get_owner_keyboard(confirm_mode=True),
     )
 
@@ -1375,11 +1425,29 @@ async def cmd_export(message: Message):
     )
 
 
+@dp.message(F.text == BTN_AI_CODE, F.from_user.id == OWNER_ID)
+async def cmd_prepare_ai_code(message: Message):
+    global awaiting_ai_code_task, awaiting_bot_code, pending_bot_code
+    awaiting_ai_code_task = True
+    awaiting_bot_code = False
+    pending_bot_code = None
+    await message.answer(
+        "Напиши, какой код или фичу сгенерировать и куда залить на GitHub.\n"
+        "Например:\n"
+        "• «Вшей в bot.py блок сравнения звёзд с Ксюшей»\n"
+        "• «Напиши отдельный файл stars_utils.py для подсчёта звёзд»\n\n"
+        "Я соберу код, проверю синтаксис и дам кнопку для заливки на GitHub.",
+        reply_markup=get_owner_keyboard(confirm_mode=True),
+    )
+
+
 @dp.message(F.text == BTN_UPDATE_BOT, F.from_user.id == OWNER_ID)
 async def cmd_prepare_bot_update(message: Message):
-    global awaiting_bot_code, pending_bot_code
+    global awaiting_bot_code, awaiting_ai_code_task, pending_bot_code, pending_target_repo_path
     awaiting_bot_code = True
+    awaiting_ai_code_task = False
     pending_bot_code = None
+    pending_target_repo_path = "bot.py"
     await message.answer(
         "Отправь новый код `bot.py` файлом или сообщением.\n"
         "Я проверю синтаксис и попрошу подтверждение перед заливкой в GitHub.",
@@ -1389,37 +1457,51 @@ async def cmd_prepare_bot_update(message: Message):
 
 @dp.message(F.text == BTN_CANCEL_BOT, F.from_user.id == OWNER_ID)
 async def cmd_cancel_bot_update(message: Message):
-    global awaiting_bot_code, pending_bot_code
+    global awaiting_bot_code, awaiting_ai_code_task, pending_bot_code, pending_target_repo_path
     awaiting_bot_code = False
+    awaiting_ai_code_task = False
     pending_bot_code = None
-    await message.answer("Обновление bot.py отменено.", reply_markup=get_owner_keyboard())
+    pending_target_repo_path = "bot.py"
+    await message.answer("Действие с кодом отменено.", reply_markup=get_owner_keyboard())
 
 
 @dp.message(F.text == BTN_CONFIRM_BOT, F.from_user.id == OWNER_ID)
 async def cmd_confirm_bot_update(message: Message):
-    global awaiting_bot_code, pending_bot_code
+    global awaiting_bot_code, awaiting_ai_code_task, pending_bot_code, pending_target_repo_path
     if not pending_bot_code:
         awaiting_bot_code = False
+        awaiting_ai_code_task = False
         await message.answer(
-            "Сначала отправь новый код `bot.py` файлом или текстом.",
+            "Сначала отправь код или задачу на генерацию кода.",
             reply_markup=get_owner_keyboard(),
         )
         return
 
     code_to_push = pending_bot_code
+    target_path = pending_target_repo_path
     pending_bot_code = None
+    pending_target_repo_path = "bot.py"
     awaiting_bot_code = False
+    awaiting_ai_code_task = False
 
-    await message.answer("Заливаю новый `bot.py` в ветку `main`...", reply_markup=get_owner_keyboard())
-    ok, res_msg = await push_new_bot_code_to_github(code_to_push)
+    await message.answer(
+        f"Заливаю `{target_path}` в ветку `{GITHUB_BRANCH}` на GitHub...",
+        reply_markup=get_owner_keyboard(),
+    )
+    ok, res_msg = await push_code_to_github(code_to_push, repo_path=target_path)
     if ok:
+        extra_note = (
+            " Render сам подхватит новый `bot.py` из `main` и перезапустит бота через 1-2 минуты."
+            if target_path == "bot.py"
+            else " Файл сохранён в репозитории."
+        )
         await message.answer(
-            f"Готово ({res_msg}). Render сам подхватит новый `bot.py` из `main` и перезапустит бота через 1-2 минуты.",
+            f"Готово ({res_msg}).{extra_note}",
             reply_markup=get_owner_keyboard(),
         )
     else:
         await message.answer(
-            f"Не удалось обновить `bot.py`: {res_msg}",
+            f"Не удалось залить `{target_path}`: {res_msg}",
             reply_markup=get_owner_keyboard(),
         )
 
@@ -1672,7 +1754,7 @@ async def handle_media_message(message: Message):
 
 @dp.message(F.text)
 async def handle_message(message: Message):
-    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key, awaiting_bot_code, pending_bot_code, awaiting_morning_status
+    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key, awaiting_bot_code, awaiting_ai_code_task, pending_bot_code, pending_target_repo_path, awaiting_morning_status
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
@@ -1696,9 +1778,34 @@ async def handle_message(message: Message):
         )
 
     elif sender_id == OWNER_ID:
+        if awaiting_ai_code_task:
+            await message.answer("Собираю код и проверяю синтаксис...", reply_markup=get_owner_keyboard(confirm_mode=True))
+            target_path, code_text = await generate_code_for_github(message.text.strip())
+            is_full_bot = target_path == "bot.py"
+            ok, msg = _validate_python_code(code_text, full_bot=is_full_bot)
+            if not ok:
+                await message.answer(
+                    f"Сгенерированный код не прошёл проверку: {msg}\nУточни задачу или нажми «{BTN_CANCEL_BOT}».",
+                    reply_markup=get_owner_keyboard(confirm_mode=True),
+                )
+                return
+
+            awaiting_ai_code_task = False
+            pending_bot_code = code_text
+            pending_target_repo_path = target_path
+            lines_count = len(code_text.splitlines())
+            snippet = "\n".join(code_text.splitlines()[:25])
+            await message.answer(
+                f"Код готов для `{target_path}` (синтаксис ОК, {lines_count} строк).\n"
+                f"Начало кода:\n```python\n{snippet}\n```\n"
+                f"Залить в `{target_path}` на GitHub?",
+                reply_markup=get_owner_keyboard(confirm_mode=True),
+            )
+            return
+
         if awaiting_bot_code:
             code_text = _extract_python_code(message.text)
-            ok, msg = _validate_python_code(code_text)
+            ok, msg = _validate_python_code(code_text, full_bot=True)
             if not ok:
                 await message.answer(
                     f"Код не прошёл проверку: {msg}\nПришли полный код или нажми «{BTN_CANCEL_BOT}».",
@@ -1708,6 +1815,7 @@ async def handle_message(message: Message):
 
             awaiting_bot_code = False
             pending_bot_code = code_text
+            pending_target_repo_path = "bot.py"
             lines_count = len(code_text.splitlines())
             await message.answer(
                 f"Код проверен (синтаксис ОК, {lines_count} строк).\n"
