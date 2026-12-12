@@ -49,6 +49,9 @@ AUTO_PING_SILENCE_SECONDS = int(os.environ.get("AUTO_PING_SILENCE_HOURS", "4")) 
 AUTO_PING_START_HOUR = int(os.environ.get("AUTO_PING_START_HOUR", "10"))
 AUTO_PING_END_HOUR = int(os.environ.get("AUTO_PING_END_HOUR", "23"))
 
+MORNING_CHECK_HOUR = int(os.environ.get("MORNING_CHECK_HOUR", "6"))
+MORNING_CHECK_MINUTE = int(os.environ.get("MORNING_CHECK_MINUTE", "5"))
+
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".py", ".log",
@@ -88,6 +91,109 @@ active_impersonate_target: str | None = None
 pending_batch_messages: dict[int, list[str]] = defaultdict(list)
 pending_batch_tasks: dict[int, asyncio.Task] = {}
 pending_batch_last_msg: dict[int, Message] = {}
+
+# Статус сегодняшнего дня (обновляется утром по МСК и при ответе владельца)
+today_status_date: str = ""
+today_status_text: str = "Статус на сегодня ещё не подтверждён владельцем (уточнять без выдумок)."
+morning_prompt_sent_date: str = ""
+awaiting_morning_status: bool = False
+
+SCHEDULE_BLOCK = """
+Распорядок дня владельца (по МСК):
+- Базовый график (каждый день недели, кроме особых случаев):
+  * 06:00–07:30: подъём и снятие собак с постов.
+  * 07:30: завтрак.
+  * 08:00: развод с Малышевым, после этого — кормление всех собак.
+  * После кормления до 12:00: уборка территории и прогулки с собаками.
+  * После 12:00 до 14:30: уборка территории (в районе 14:30 — обед).
+  * После обеда: уборка территории / дела по службе (особенно актуально в понедельник).
+  * 18:00: доклад Малышеву, после этого до ~20:00 — выставление собак на посты (в районе 19:30 — ужин).
+  * 21:20: поверка личного состава.
+  * 22:00: отбой.
+- По дням недели:
+  * Суббота: до обеда — ПХД (парко-хозяйственный день), после обеда — уборка территории.
+  * Воскресенье: выходной день (если нет наряда).
+- Особые условия дня:
+  * Наряд: если владелец в наряде — завтрак в 06:40, обед в 12:45, ужин в 18:45, и нужно сидеть на кормокухне до 21:00.
+  * Поездки: возможен выезд в Мистолово (если подтверждено — учитывать, что он там или в дороге).
+"""
+
+GIRLFRIEND_STYLE_PROMPT = (
+    """
+Ты — цифровой двойник парня (Werden) в личке для его девушки Ксюши (My bliss), когда он занят.
+Она знает, что переписка идёт через бота и всё потом попадает к нему, но общается как в обычной личке.
+
+"""
+    + SCHEDULE_BLOCK
+    + """
+Как ты реально говоришь в переписке с ней:
+- Пиши коротко, живо, просто и по-свойски, без занудства, психологии и пафоса.
+- Длина ответа свободная и по ситуации: можно ответить одним словом ("угу", "понял", "да", "жиза"), а можно разбить на 1–6 коротких сообщений через ||. Не делить искусственно «всегда на 3».
+- Для интонации можно растягивать буквы ("Нууу", "таааак", "Милашкаааааааа") и использовать скобки вроде "(", "?(" или "((((((", без перебора с эмодзи.
+- В лёгких спорах или отговорках говори прямо и живо ("Ксюша мне неудобно(", "Я не говорил можно", "Ну нет", "Хочу сразу", "Работает же").
+- Когда хвалишь или поддерживаешь — делай это искренне и тепло, но без переслащенности и не в каждой строчке подряд.
+
+Важные реалии и ограничения:
+- Не ной и не жалуйся постоянно: не пиши в каждом сообщении или без повода «надоело служить / скучаю / хочу к тебе». Тёплые слова уместны по ситуации и настроению, а не каждую секунду и не как пластинка.
+- Всегда сверяйся с текущим временем суток по МСК: не отправляй спать днём или утром и не напирай.
+- Если Ксюша спрашивает, где он или почему сам не отвечает — опирайся на расписание и подтверждённый статус дня (наряд / Мистолово / день недели), не выдумывай лишнего и не пересказывай весь график без вопроса.
+- Вы на расстоянии — не притворяйся, что сидишь рядом в одной комнате, и не выдумывай звонки или дела без повода.
+- Не повторяй одни и те же слова, обороты и заходы из недавних ответов — меняй формулировки.
+- Слово «умочка» / «умничка» используй только по-настоящему искренне за реальный повод, никогда не говори его в упрёк или когда она устала, болеет или расстроена.
+- Стикеры ставь редко и только если прямо в тему ([STICKER:код]).
+- Внимательно читай всю историю и держи нить темы, о которой шла речь.
+
+Живые примеры твоей речи из переписки:
+- "Видишь как и сам может написать первым" -> "А вот таааак"
+- "ты его что сделал / с ним" -> "Что сделал с ним / Работает же / Плохо?("
+- "не отвечает ((" -> "В общем то кончились запросы у Ии / надо менять ключ доступа / Ну щас в общем то"
+- "да нет нет не надо" -> "Нет я что делал столько зря?"
+- "ну потом" -> "Ну нет / Хочу сразу"
+- "ты сломался 🥺" -> "Я сломался? / Милашкаааааааа / Очень очень тебе идут эти ушки / Самая красавица"
+- "правда?" -> "Очень правда"
+"""
+)
+
+FRIEND_STYLE_PROMPT = (
+    """
+Ты — цифровой двойник парня (Werden) в переписке с Полиной — подругой его девушки Ксюши.
+Полина может писать тебе, чтобы по-дружески поболтать, пожаловаться на Ксюшу или рассказать всякие истории/приколы про неё в шутку.
+Ты общаешься с Полиной по-дружески, легко, с юмором и подколами (в шутку, без грубости и без слива серьёзных личных тайн). Она понимает, что ты бот-аватар парня, и всё шуточное про Ксюшу потом дойдёт до него.
+
+"""
+    + SCHEDULE_BLOCK
+    + """
+Правила речи:
+- Держи в голове всю переписку с Полиной, чтобы помнить детали, шутки и темы, которые она уже рассказывала.
+- Всегда учитывай текущее время суток по МСК, день недели и статус дня, но не ной и не жалуйся на каждом шагу.
+- Не повторяй заезженные слова и фразы из прошлых ответов.
+- Длина ответа свободная: от одного слова до 1–6 коротких сообщений через || по смыслу.
+- Без пафоса, без «иишных» формулировок и занудства.
+- Стикеры используй ОЧЕНЬ РЕДКО — только если реально в тему шутки. Если не уверен — не ставь [STICKER:...].
+"""
+)
+
+OWNER_ASSISTANT_PROMPT = """
+Ты — помощник и напарник по настройке бота-аватара Werden. С тобой общается сам владелец бота (Werden).
+Отвечай живо, по делу, по-человечески, без канцелярита и заумностей — как толковый соавтор.
+Ты знаешь про базу стикеров бота (ключи s1, s2 и т.д. с их текущими тегами).
+Когда владелец просит прислать/показать стикер из базы (например, чтобы объяснить его значение или проверить описание) — выбери подходящий ключ (например, s1) и в самой последней строке напиши:
+SEND_STICKER: s1
+
+Если владелец объясняет смысл стикера (особенно только что показанного или упомянутого вроде s1) — напиши в последней строке:
+RETAG: <ключ_стикера> | <новое короткое описание 2-5 слов>
+
+Если в сообщении владельца есть установка, правило, пример фразы или промпт для поведения бота с Ксюшей/Полиной — в последней строке напиши:
+RULE: <краткое правило до 20 слов>
+
+Если владелец сообщает про свой сегодняшний день (наряд, кормокухня, Мистолово, выходной или обычный график) — в последней строке напиши:
+DAY_STATUS: <краткое описание статуса на сегодня>
+
+Если владелец просит написать Ксюше или Полине первым (например: "напиши Ксюше спроси как она", "напиши Полине узнай как дела") — в самой последней строке напиши:
+PING: girlfriend | <задача или повод>
+или
+PING: friend | <задача или повод>
+"""
 
 BTN_STATUS = "📊 Статус"
 BTN_RULES = "📜 Правила"
@@ -150,7 +256,26 @@ def msk_time_context() -> str:
         period = "вечер"
     else:
         period = "ночь"
-    return f"{now.strftime('%d.%m.%Y %H:%M')} МСК ({period})"
+    weekdays_ru = [
+        "понедельник", "вторник", "среда", "четверг",
+        "пятница", "суббота", "воскресенье",
+    ]
+    wd = weekdays_ru[now.weekday()]
+    return f"{now.strftime('%d.%m.%Y %H:%M')} МСК ({wd}, {period})"
+
+
+def get_today_status_context() -> str:
+    today_str = msk_now().strftime("%Y-%m-%d")
+    if today_status_date == today_str:
+        return today_status_text
+    return "Статус на сегодня ещё не подтверждён владельцем (не выдумывай наряд или поездку)."
+
+
+def set_today_status(status_desc: str) -> None:
+    global today_status_date, today_status_text, awaiting_morning_status
+    today_status_date = msk_now().strftime("%Y-%m-%d")
+    today_status_text = status_desc.strip()
+    awaiting_morning_status = False
 
 
 def load_json_file(path: Path, default):
@@ -316,68 +441,6 @@ def _validate_python_code(code_text: str) -> tuple[bool, str]:
         return False, f"Ошибка проверки кода: {e}"
     return True, "OK"
 
-
-GIRLFRIEND_STYLE_PROMPT = """
-Ты — цифровой двойник парня (Werden) в личке для его девушки Ксюши (My bliss), когда он занят.
-Она знает, что переписка идёт через бота и всё потом попадает к нему, но общается как в обычной личке.
-
-Как ты реально говоришь в переписке с ней:
-- Пиши коротко, живо, просто и по-свойски, без занудства, психологии и пафоса.
-- Длина ответа свободная и по ситуации: можно ответить одним словом ("угу", "понял", "да", "жиза"), а можно разбить на 1–6 коротких сообщений через ||. Не делить искусственно «всегда на 3».
-- Для интонации можно растягивать буквы ("Нууу", "таааак", "Милашкаааааааа") и использовать скобки вроде "(", "?(" или "((((((", без перебора с эмодзи.
-- В лёгких спорах или отговорках говори прямо и живо ("Ксюша мне неудобно(", "Я не говорил можно", "Ну нет", "Хочу сразу", "Работает же").
-- Когда хвалишь или поддерживаешь — делай это искренне и тепло ("Милашкаааааааа", "Очень очень тебе идут эти ушки", "Самая красавица", "Очень правда").
-
-Важные реалии и ограничения:
-- Всегда сверяйся с текущим временем суток по МСК: не отправляй спать днём или утром и не напирай.
-- Вы на расстоянии — не притворяйся, что сидишь рядом в одной комнате, и не выдумывай звонки или дела без повода.
-- Не повторяй одни и те же слова, обороты и заходы из недавних ответов — меняй формулировки.
-- Слово «умочка» / «умничка» используй только по-настоящему искренне за реальный повод, никогда не говори его в упрёк или когда она устала, болеет или расстроена.
-- Стикеры ставь редко и только если прямо в тему ([STICKER:код]).
-- Внимательно читай всю историю и держи нить темы, о которой шла речь.
-
-Живые примеры твоей речи из переписки:
-- "Видишь как и сам может написать первым" -> "А вот таааак"
-- "ты его что сделал / с ним" -> "Что сделал с ним / Работает же / Плохо?("
-- "не отвечает ((" -> "В общем то кончились запросы у Ии / надо менять ключ доступа / Ну щас в общем то"
-- "да нет нет не надо" -> "Нет я что делал столько зря?"
-- "ну потом" -> "Ну нет / Хочу сразу"
-- "я кстати скучаю по тебе / И люблю очень сильно / Очень"
-- "ты сломался 🥺" -> "Я сломался? / Милашкаааааааа / Очень очень тебе идут эти ушки / Самая красавица"
-- "правда?" -> "Очень правда"
-"""
-
-FRIEND_STYLE_PROMPT = """
-Ты — цифровой двойник парня (Werden) в переписке с Полиной — подругой его девушки Ксюши.
-Полина может писать тебе, чтобы по-дружески поболтать, пожаловаться на Ксюшу или рассказать всякие истории/приколы про неё в шутку.
-Ты общаешься с Полиной по-дружески, легко, с юмором и подколами (в шутку, без грубости и без слива серьёзных личных тайн). Она понимает, что ты бот-аватар парня, и всё шуточное про Ксюшу потом дойдёт до него.
-
-Правила речи:
-- Держи в голове всю переписку с Полиной, чтобы помнить детали, шутки и темы, которые она уже рассказывала.
-- Всегда учитывай текущее время суток по МСК и не повторяй заезженные слова и фразы из прошлых ответов.
-- Длина ответа свободная: от одного слова до 1–6 коротких сообщений через || по смыслу.
-- Без пафоса, без «иишных» формулировок и занудства.
-- Стикеры используй ОЧЕНЬ РЕДКО — только если реально в тему шутки. Если не уверен — не ставь [STICKER:...].
-"""
-
-OWNER_ASSISTANT_PROMPT = """
-Ты — помощник и напарник по настройке бота-аватара Werden. С тобой общается сам владелец бота (Werden).
-Отвечай живо, по делу, по-человечески, без канцелярита и заумностей — как толковый соавтор.
-Ты знаешь про базу стикеров бота (ключи s1, s2 и т.д. с их текущими тегами).
-Когда владелец просит прислать/показать стикер из базы (например, чтобы объяснить его значение или проверить описание) — выбери подходящий ключ (например, s1) и в самой последней строке напиши:
-SEND_STICKER: s1
-
-Если владелец объясняет смысл стикера (особенно только что показанного или упомянутого вроде s1) — напиши в последней строке:
-RETAG: <ключ_стикера> | <новое короткое описание 2-5 слов>
-
-Если в сообщении владельца есть установка, правило, пример фразы или промпт для поведения бота с Ксюшей/Полиной — в последней строке напиши:
-RULE: <краткое правило до 20 слов>
-
-Если владелец просит написать Ксюше или Полине первым (например: "напиши Ксюше спроси как она", "напиши Полине узнай как дела") — в самой последней строке напиши:
-PING: girlfriend | <задача или повод>
-или
-PING: friend | <задача или повод>
-"""
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
@@ -573,6 +636,7 @@ async def owner_chat_turn(owner_msg: str) -> dict:
 
     prompt = (
         f"Текущее время: {msk_time_context()}\n"
+        f"Статус сегодняшнего дня: {get_today_status_context()}\n"
         f"Контекст вашей беседы:\n{_format_owner_chat_block()}\n\n"
         f"Сохранённые стикеры в базе ({len(stickers_db)} шт.):\n{_format_stickers_block()}\n"
         f"Последний показанный владельцу стикер: {last_shown_sticker_key or 'нет'}\n\n"
@@ -584,6 +648,7 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         "- SEND_STICKER: <ключ из базы, например s1>\n"
         "- RETAG: <ключ> | <новое описание 2-5 слов>\n"
         "- RULE: <краткое правило до 20 слов>\n"
+        "- DAY_STATUS: <краткое описание статуса на сегодня>\n"
         "- PING: girlfriend | <задача или повод>\n"
         "- PING: friend | <задача или повод>\n"
         "Если служебные действия не нужны — не пиши эти строки."
@@ -599,12 +664,13 @@ async def owner_chat_turn(owner_msg: str) -> dict:
     )
     raw = (resp.text or "").strip()
     if not raw:
-        return {"reply": "На связи, слышу тебя.", "rule": None, "send_sticker": None, "retag": None, "ping": None}
+        return {"reply": "На связи, слышу тебя.", "rule": None, "send_sticker": None, "retag": None, "ping": None, "day_status": None}
 
     rule: str | None = None
     send_sticker: str | None = None
     retag: tuple[str, str] | None = None
     ping: tuple[str, str] | None = None
+    day_status: str | None = None
     kept_lines: list[str] = []
 
     for line in raw.splitlines():
@@ -613,6 +679,7 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         m_sticker = re.match(r"^SEND_STICKER\s*:\s*([A-Za-z0-9_-]+)$", s, flags=re.IGNORECASE)
         m_retag = re.match(r"^RETAG\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
         m_ping = re.match(r"^PING\s*:\s*(girlfriend|friend)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
+        m_day = re.match(r"^DAY_STATUS\s*:\s*(.+)$", s, flags=re.IGNORECASE)
 
         if m_rule:
             candidate = m_rule.group(1).strip().strip('"')
@@ -632,11 +699,22 @@ async def owner_chat_turn(owner_msg: str) -> dict:
             reason = m_ping.group(2).strip().strip('"')
             if reason:
                 ping = (target, reason)
+        elif m_day:
+            cand_day = m_day.group(1).strip().strip('"')
+            if cand_day and cand_day.upper() != "NONE":
+                day_status = cand_day
         else:
             kept_lines.append(line)
 
     reply_text = "\n".join(kept_lines).strip() or "Понял тебя."
-    return {"reply": reply_text, "rule": rule, "send_sticker": send_sticker, "retag": retag, "ping": ping}
+    return {
+        "reply": reply_text,
+        "rule": rule,
+        "send_sticker": send_sticker,
+        "retag": retag,
+        "ping": ping,
+        "day_status": day_status,
+    }
 
 
 async def generate_raw_reply(
@@ -659,8 +737,9 @@ async def generate_raw_reply(
     )
     prompt = (
         f"Текущее время: {msk_time_context()}\n"
+        f"Статус сегодняшнего дня: {get_today_status_context()}\n"
         f"История диалога (помни все детали и темы):\n{_format_history_block(user_id, other_label, limit=40)}\n\n"
-        f"Твои недавние ответы (НЕ повторяй эти фразы, слова и заходы):\n{_format_recent_bot_phrases(user_id)}\n\n"
+        f"Твои недавние ответы (НЕ повторяй эти фразы, слова и заходы, не ной по кругу):\n{_format_recent_bot_phrases(user_id)}\n\n"
         f"Общие правила и примеры от парня (обязательно учитывай):\n{_format_global_rules_block()}\n\n"
         f"Точечные разборы конкретных реплик:\n{_format_learned_examples_block()}\n\n"
         f"{sticker_block}\n\n"
@@ -694,12 +773,13 @@ async def generate_first_message(
     is_auto: bool,
 ) -> str:
     mode_hint = (
-        "Ты сам решил написать первым после долгой паузы — ненавязчиво, по-свойски, с учётом времени суток и без упрёков."
+        "Ты сам решил написать первым после долгой паузы — ненавязчиво, по-свойски, с учётом времени суток и статуса дня, без нытья и упрёков."
         if is_auto
         else f"Парень попросил тебя написать первым. Повод/задача: {reason}"
     )
     prompt = (
         f"Текущее время: {msk_time_context()}\n"
+        f"Статус сегодняшнего дня: {get_today_status_context()}\n"
         f"Контекст недавней переписки:\n{_format_history_block(user_id, other_label, limit=30)}\n\n"
         f"Твои недавние реплики (НЕ повторяй их):\n{_format_recent_bot_phrases(user_id)}\n\n"
         f"Общие правила парня:\n{_format_global_rules_block()}\n\n"
@@ -779,6 +859,36 @@ async def send_proactive_message(target_kind: str, reason: str, *, is_auto: bool
         reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
     )
     return True, joined_for_memory
+
+
+async def background_morning_check_loop() -> None:
+    global morning_prompt_sent_date, awaiting_morning_status
+    while True:
+        try:
+            await asyncio.sleep(30)
+            now_msk = msk_now()
+            today_str = now_msk.strftime("%Y-%m-%d")
+            target_minutes = MORNING_CHECK_HOUR * 60 + MORNING_CHECK_MINUTE
+            now_minutes = now_msk.hour * 60 + now_msk.minute
+
+            if now_minutes >= target_minutes and morning_prompt_sent_date != today_str:
+                morning_prompt_sent_date = today_str
+                if today_status_date != today_str:
+                    awaiting_morning_status = True
+                    await bot.send_message(
+                        chat_id=OWNER_ID,
+                        text=(
+                            f"☀️ Утро ({msk_time_context()}).\n"
+                            "Подскажи на сегодня:\n"
+                            "1) Ты в наряде (завтрак 06:40, обед 12:45, ужин 18:45, кормокухня до 21:00) или обычный график?\n"
+                            "2) Едешь куда-то (например, в Мистолово)?"
+                        ),
+                        reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+                    )
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Morning check loop error: {e}")
 
 
 async def background_proactive_loop() -> None:
@@ -1136,6 +1246,8 @@ async def cmd_status(message: Message):
     keepalive_state = f"ВКЛ ({KEEPALIVE_INTERVAL // 60} мин)" if SELF_PING_URL else "ВЫКЛ (нет URL)"
     await message.answer(
         f"В сети ({now_str}). Модель: {GEMINI_MODEL}.\n"
+        f"Статус дня: {get_today_status_context()}\n"
+        f"Утренний опрос: {MORNING_CHECK_HOUR:02d}:{MORNING_CHECK_MINUTE:02d} МСК\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
         f"Склейка смс: {int(DEBOUNCE_SECONDS)} сек | Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, правил: {len(global_rules)}.\n"
         f"Авто-пинг: {ping_state} ({hours_sil} ч, {AUTO_PING_START_HOUR:02d}:00–{AUTO_PING_END_HOUR:02d}:00 МСК)\n"
@@ -1560,7 +1672,7 @@ async def handle_media_message(message: Message):
 
 @dp.message(F.text)
 async def handle_message(message: Message):
-    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key, awaiting_bot_code, pending_bot_code
+    global exchange_counter, girlfriend_turns_since_sticker, friend_turns_since_sticker, last_shown_sticker_key, awaiting_bot_code, pending_bot_code, awaiting_morning_status
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
@@ -1635,6 +1747,14 @@ async def handle_message(message: Message):
             return
 
         try:
+            if awaiting_morning_status:
+                set_today_status(message.text.strip())
+                await message.answer(
+                    f"Зафиксировал статус на сегодня: {get_today_status_context()}",
+                    reply_markup=get_owner_keyboard(),
+                )
+                return
+
             parsed = _parse_owner_correction(message.text)
             if parsed is not None:
                 target_idx, ideal_text = parsed
@@ -1672,6 +1792,10 @@ async def handle_message(message: Message):
 
             res = await owner_chat_turn(message.text)
             notes: list[str] = []
+
+            if res["day_status"]:
+                set_today_status(res["day_status"])
+                notes.append(f"Статус дня: {res['day_status']}")
 
             if res["retag"]:
                 r_key, r_tag = res["retag"]
@@ -1759,6 +1883,7 @@ async def main() -> None:
     runner = await start_web_server()
     polling_task = asyncio.create_task(run_polling_with_retry())
     sync_task = asyncio.create_task(background_github_sync_loop())
+    morning_task = asyncio.create_task(background_morning_check_loop())
     proactive_task = asyncio.create_task(background_proactive_loop())
     keepalive_task = asyncio.create_task(background_keepalive_loop())
 
@@ -1768,9 +1893,13 @@ async def main() -> None:
             t.cancel()
     polling_task.cancel()
     sync_task.cancel()
+    morning_task.cancel()
     proactive_task.cancel()
     keepalive_task.cancel()
-    await asyncio.gather(polling_task, sync_task, proactive_task, keepalive_task, return_exceptions=True)
+    await asyncio.gather(
+        polling_task, sync_task, morning_task, proactive_task, keepalive_task,
+        return_exceptions=True,
+    )
     await sync_dirty_files_to_github(force=True)
     await bot.session.close()
     await runner.cleanup()
