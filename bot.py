@@ -42,6 +42,8 @@ SELF_PING_URL = (
 ).strip().rstrip("/")
 KEEPALIVE_INTERVAL = int(os.environ.get("KEEPALIVE_INTERVAL", "600"))
 
+DEBOUNCE_SECONDS = float(os.environ.get("DEBOUNCE_SECONDS", "15.0"))
+
 MSK_TZ = timezone(timedelta(hours=3))
 AUTO_PING_SILENCE_SECONDS = int(os.environ.get("AUTO_PING_SILENCE_HOURS", "4")) * 3600
 AUTO_PING_START_HOUR = int(os.environ.get("AUTO_PING_START_HOUR", "10"))
@@ -61,7 +63,7 @@ stickers_db: dict[str, dict[str, str]] = {}
 learned_examples: list[dict[str, str]] = []
 global_rules: list[str] = []
 
-recent_exchanges: deque[dict] = deque(maxlen=30)
+recent_exchanges: deque[dict] = deque(maxlen=40)
 exchange_counter = 0
 
 girlfriend_turns_since_sticker = 99
@@ -81,6 +83,11 @@ pending_bot_code: str | None = None
 
 # Режим прямого входа в чат от лица бота: None | "girlfriend" | "friend"
 active_impersonate_target: str | None = None
+
+# Буфер склейки коротких сообщений с задержкой DEBOUNCE_SECONDS (15 сек)
+pending_batch_messages: dict[int, list[str]] = defaultdict(list)
+pending_batch_tasks: dict[int, asyncio.Task] = {}
+pending_batch_last_msg: dict[int, Message] = {}
 
 BTN_STATUS = "📊 Статус"
 BTN_RULES = "📜 Правила"
@@ -128,18 +135,22 @@ def get_owner_keyboard(confirm_mode: bool = False, chat_mode: bool = False) -> R
     )
 
 
-def _resolve_target(target_kind: str | None) -> tuple[int, str, str] | None:
-    if target_kind == "girlfriend":
-        return GIRLFRIEND_ID, "Ксюша", GIRLFRIEND_STYLE_PROMPT
-    if target_kind == "friend":
-        if not GIRLFRIEND_FRIEND_ID:
-            return None
-        return GIRLFRIEND_FRIEND_ID, "Полина", FRIEND_STYLE_PROMPT
-    return None
-
-
 def msk_now() -> datetime:
     return datetime.now(MSK_TZ)
+
+
+def msk_time_context() -> str:
+    now = msk_now()
+    h = now.hour
+    if 5 <= h < 12:
+        period = "утро"
+    elif 12 <= h < 17:
+        period = "день"
+    elif 17 <= h < 23:
+        period = "вечер"
+    else:
+        period = "ночь"
+    return f"{now.strftime('%d.%m.%Y %H:%M')} МСК ({period})"
 
 
 def load_json_file(path: Path, default):
@@ -312,16 +323,18 @@ GIRLFRIEND_STYLE_PROMPT = """
 
 Как ты реально говоришь в переписке с ней:
 - Пиши коротко, живо, просто и по-свойски, без занудства, психологии и пафоса.
-- Часто разбивай мысль на 1–3 коротких сообщения через || (например: "Я кстати скучаю по тебе\n||И люблю очень сильно\n||Очень").
+- Длина ответа свободная и по ситуации: можно ответить одним словом ("угу", "понял", "да", "жиза"), а можно разбить на 1–6 коротких сообщений через ||. Не делить искусственно «всегда на 3».
 - Для интонации можно растягивать буквы ("Нууу", "таааак", "Милашкаааааааа") и использовать скобки вроде "(", "?(" или "((((((", без перебора с эмодзи.
 - В лёгких спорах или отговорках говори прямо и живо ("Ксюша мне неудобно(", "Я не говорил можно", "Ну нет", "Хочу сразу", "Работает же").
 - Когда хвалишь или поддерживаешь — делай это искренне и тепло ("Милашкаааааааа", "Очень очень тебе идут эти ушки", "Самая красавица", "Очень правда").
 
 Важные реалии и ограничения:
-- Вы на расстоянии — не притворяйся, что сидишь рядом в одной комнате и не пиши шаблонные фразы в духе «я рядом / обнимаю крепко».
-- Не повторяй одни и те же фразы из последних сообщений и не звучи как нейросеть или психолог.
+- Всегда сверяйся с текущим временем суток по МСК: не отправляй спать днём или утром и не напирай.
+- Вы на расстоянии — не притворяйся, что сидишь рядом в одной комнате, и не выдумывай звонки или дела без повода.
+- Не повторяй одни и те же слова, обороты и заходы из недавних ответов — меняй формулировки.
 - Слово «умочка» / «умничка» используй только по-настоящему искренне за реальный повод, никогда не говори его в упрёк или когда она устала, болеет или расстроена.
 - Стикеры ставь редко и только если прямо в тему ([STICKER:код]).
+- Внимательно читай всю историю и держи нить темы, о которой шла речь.
 
 Живые примеры твоей речи из переписки:
 - "Видишь как и сам может написать первым" -> "А вот таааак"
@@ -340,8 +353,9 @@ FRIEND_STYLE_PROMPT = """
 Ты общаешься с Полиной по-дружески, легко, с юмором и подколами (в шутку, без грубости и без слива серьёзных личных тайн). Она понимает, что ты бот-аватар парня, и всё шуточное про Ксюшу потом дойдёт до него.
 
 Правила речи:
-- Короткие живые реплики в дружеском тоне, можно разбить на 1-2 коротких сообщения через ||.
-- Не спамь словом «умочка» и не повторяй одни и те же фразы по кругу.
+- Держи в голове всю переписку с Полиной, чтобы помнить детали, шутки и темы, которые она уже рассказывала.
+- Всегда учитывай текущее время суток по МСК и не повторяй заезженные слова и фразы из прошлых ответов.
+- Длина ответа свободная: от одного слова до 1–6 коротких сообщений через || по смыслу.
 - Без пафоса, без «иишных» формулировок и занудства.
 - Стикеры используй ОЧЕНЬ РЕДКО — только если реально в тему шутки. Если не уверен — не ставь [STICKER:...].
 """
@@ -369,16 +383,27 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Каждый элемент истории: {"role": "user"|"assistant", "content": str, "media": dict | None}
-history: dict[int, deque[dict]] = defaultdict(lambda: deque(maxlen=25))
-owner_chat_history: deque[dict[str, str]] = deque(maxlen=16)
+# Расширенная память до 100 сообщений на человека: {"role": "user"|"assistant", "content": str, "media": dict | None}
+history: dict[int, deque[dict]] = defaultdict(lambda: deque(maxlen=100))
+owner_chat_history: deque[dict[str, str]] = deque(maxlen=20)
 
 
-def _format_history_block(user_id: int, other_label: str) -> str:
+def _resolve_target(target_kind: str | None) -> tuple[int, str, str] | None:
+    if target_kind == "girlfriend":
+        return GIRLFRIEND_ID, "Ксюша", GIRLFRIEND_STYLE_PROMPT
+    if target_kind == "friend":
+        if not GIRLFRIEND_FRIEND_ID:
+            return None
+        return GIRLFRIEND_FRIEND_ID, "Полина", FRIEND_STYLE_PROMPT
+    return None
+
+
+def _format_history_block(user_id: int, other_label: str, limit: int = 40) -> str:
     if not history[user_id]:
         return "Пока сообщений не было."
+    items = list(history[user_id])[-limit:]
     lines = []
-    for item in history[user_id]:
+    for item in items:
         role = other_label if item["role"] == "user" else "Werden"
         lines.append(f"{role}: {item['content']}")
     return "\n".join(lines)
@@ -395,7 +420,7 @@ def _format_owner_chat_block() -> str:
 
 
 def _format_recent_bot_phrases(user_id: int) -> str:
-    bot_msgs = [item["content"] for item in history[user_id] if item["role"] == "assistant"][-6:]
+    bot_msgs = [item["content"] for item in history[user_id] if item["role"] == "assistant"][-10:]
     if not bot_msgs:
         return "Ещё не отвечал."
     return "\n".join(f"- {m}" for m in bot_msgs)
@@ -410,7 +435,7 @@ def _format_stickers_block() -> str:
 def _format_learned_examples_block() -> str:
     if not learned_examples:
         return "Точечных разборов пока нет."
-    tail = learned_examples[-15:]
+    tail = learned_examples[-20:]
     lines = []
     for ex in tail:
         lines.append(
@@ -423,7 +448,7 @@ def _format_learned_examples_block() -> str:
 def _format_global_rules_block() -> str:
     if not global_rules:
         return "Общих правил от владельца пока нет."
-    tail = global_rules[-25:]
+    tail = global_rules[-30:]
     return "\n".join(f"- {r}" for r in tail)
 
 
@@ -437,8 +462,8 @@ async def _send_history_and_media_to_owner(target_id: int, label: str) -> None:
         )
         return
 
-    lines = [f"📜 Последние сообщения с {label} ({len(items)}):"]
-    for it in items[-15:]:
+    lines = [f"📜 Последние сообщения с {label} (всего в памяти: {len(items)}):"]
+    for it in items[-20:]:
         who = label if it["role"] == "user" else "Бот"
         lines.append(f"• {who}: {it['content']}")
 
@@ -547,6 +572,7 @@ async def owner_chat_turn(owner_msg: str) -> dict:
     recent_ex_block = "\n".join(recent_ex_lines) if recent_ex_lines else "Недавних реплик пока нет."
 
     prompt = (
+        f"Текущее время: {msk_time_context()}\n"
         f"Контекст вашей беседы:\n{_format_owner_chat_block()}\n\n"
         f"Сохранённые стикеры в базе ({len(stickers_db)} шт.):\n{_format_stickers_block()}\n"
         f"Последний показанный владельцу стикер: {last_shown_sticker_key or 'нет'}\n\n"
@@ -632,13 +658,14 @@ async def generate_raw_reply(
         else "Сейчас стикеры не отправляй — тег [STICKER:...] не пиши."
     )
     prompt = (
-        f"Контекст диалога:\n{_format_history_block(user_id, other_label)}\n\n"
-        f"Твои недавние ответы (НЕ повторяй эти фразы и слова):\n{_format_recent_bot_phrases(user_id)}\n\n"
+        f"Текущее время: {msk_time_context()}\n"
+        f"История диалога (помни все детали и темы):\n{_format_history_block(user_id, other_label, limit=40)}\n\n"
+        f"Твои недавние ответы (НЕ повторяй эти фразы, слова и заходы):\n{_format_recent_bot_phrases(user_id)}\n\n"
         f"Общие правила и примеры от парня (обязательно учитывай):\n{_format_global_rules_block()}\n\n"
         f"Точечные разборы конкретных реплик:\n{_format_learned_examples_block()}\n\n"
         f"{sticker_block}\n\n"
         f"Сообщение от {other_label}:\n{user_text}\n\n"
-        "Дай ответ пачкой коротких сообщений через ||."
+        "Ответь по смыслу: можно одним словом или разбить на 1-6 коротких сообщений через ||."
     )
 
     contents: list = []
@@ -652,7 +679,7 @@ async def generate_raw_reply(
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
             temperature=0.68,
-            max_output_tokens=200,
+            max_output_tokens=260,
         ),
     )
     return (resp.text or "").strip()
@@ -667,16 +694,17 @@ async def generate_first_message(
     is_auto: bool,
 ) -> str:
     mode_hint = (
-        "Ты сам решил написать первым после долгой паузы — ненавязчиво, по-свойски, без упрёков."
+        "Ты сам решил написать первым после долгой паузы — ненавязчиво, по-свойски, с учётом времени суток и без упрёков."
         if is_auto
         else f"Парень попросил тебя написать первым. Повод/задача: {reason}"
     )
     prompt = (
-        f"Контекст недавней переписки:\n{_format_history_block(user_id, other_label)}\n\n"
+        f"Текущее время: {msk_time_context()}\n"
+        f"Контекст недавней переписки:\n{_format_history_block(user_id, other_label, limit=30)}\n\n"
         f"Твои недавние реплики (НЕ повторяй их):\n{_format_recent_bot_phrases(user_id)}\n\n"
         f"Общие правила парня:\n{_format_global_rules_block()}\n\n"
         f"{mode_hint}\n"
-        f"Напиши {other_label} первым пачкой из 1-2 коротких сообщений через || (без тегов стикеров)."
+        f"Напиши {other_label} первым: от одного слова до 1-6 коротких сообщений через || (без тегов стикеров)."
     )
     resp = await client.aio.models.generate_content(
         model=GEMINI_MODEL,
@@ -684,7 +712,7 @@ async def generate_first_message(
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
             temperature=0.72,
-            max_output_tokens=140,
+            max_output_tokens=180,
         ),
     )
     return (resp.text or "").strip()
@@ -705,7 +733,7 @@ def _parse_parts(raw: str, allow_sticker: bool) -> tuple[list[str], str | None]:
     parts = [p.strip() for p in cleaned.split("||") if p.strip()]
     if not parts and cleaned:
         parts = [cleaned]
-    return parts[:4], chosen_key
+    return parts[:6], chosen_key
 
 
 async def send_proactive_message(target_kind: str, reason: str, *, is_auto: bool) -> tuple[bool, str]:
@@ -843,7 +871,7 @@ async def _process_interlocutor_input(
     for idx, part in enumerate(parts):
         await message.answer(part)
         if idx < len(parts) - 1:
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.75)
 
     sticker_note = ""
     sent_sticker_info: tuple[str, str, str] | None = None
@@ -872,7 +900,7 @@ async def _process_interlocutor_input(
 
     summary = await make_summary(label, memory_label, joined_for_memory)
     report = (
-        f"{badge} Реплика #{ex_id} — {label} прислала:\n{memory_label}\n\n"
+        f"{badge} Реплика #{ex_id} — {label} написала:\n{memory_label}\n\n"
         f"🤖 Бот ответил:\n{joined_for_memory}{sticker_note}\n\n"
         f"📌 Суть: {summary}\n\n"
         f"Разбор реплики: напиши `{ex_id}: я бы ответил...` или просто напиши мне в свободной форме"
@@ -890,6 +918,66 @@ async def _process_interlocutor_input(
         await _forward_media_to_owner(message, ex_id, label, caption_extra=caption_extra)
 
     return new_turns
+
+
+async def _flush_debounced_text(sender_id: int, label: str, badge: str, system_prompt: str, cooldown: int) -> None:
+    global girlfriend_turns_since_sticker, friend_turns_since_sticker
+    try:
+        await asyncio.sleep(DEBOUNCE_SECONDS)
+        chunks = pending_batch_messages.pop(sender_id, [])
+        last_msg = pending_batch_last_msg.pop(sender_id, None)
+        pending_batch_tasks.pop(sender_id, None)
+
+        if not chunks or last_msg is None:
+            return
+
+        combined_text = "\n".join(chunks).strip()
+        turns_now = girlfriend_turns_since_sticker if sender_id == GIRLFRIEND_ID else friend_turns_since_sticker
+
+        updated_turns = await _process_interlocutor_input(
+            last_msg,
+            sender_id=sender_id,
+            label=label,
+            badge=badge,
+            system_prompt=system_prompt,
+            turns_since_sticker=turns_now,
+            sticker_cooldown=cooldown,
+            prompt_text=combined_text,
+            memory_label=combined_text,
+        )
+
+        if sender_id == GIRLFRIEND_ID:
+            girlfriend_turns_since_sticker = updated_turns
+        else:
+            friend_turns_since_sticker = updated_turns
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"Debounce flush error for {sender_id}: {e}")
+
+
+def _schedule_debounced_text(
+    message: Message,
+    *,
+    sender_id: int,
+    label: str,
+    badge: str,
+    system_prompt: str,
+    cooldown: int,
+) -> None:
+    last_incoming_ts[sender_id] = asyncio.get_running_loop().time()
+    auto_ping_sent_for_cycle[sender_id] = False
+
+    pending_batch_messages[sender_id].append(message.text.strip())
+    pending_batch_last_msg[sender_id] = message
+
+    old_task = pending_batch_tasks.get(sender_id)
+    if old_task and not old_task.done():
+        old_task.cancel()
+
+    pending_batch_tasks[sender_id] = asyncio.create_task(
+        _flush_debounced_text(sender_id, label, badge, system_prompt, cooldown)
+    )
 
 
 def _parse_owner_correction(text: str) -> tuple[int | None, str] | None:
@@ -1044,12 +1132,12 @@ async def cmd_status(message: Message):
     pending = ", ".join(sorted(dirty_files)) if dirty_files else "нет"
     ping_state = "ВКЛ" if auto_ping_enabled else "ВЫКЛ"
     hours_sil = AUTO_PING_SILENCE_SECONDS // 3600
-    now_str = msk_now().strftime("%H:%M МСК")
+    now_str = msk_time_context()
     keepalive_state = f"ВКЛ ({KEEPALIVE_INTERVAL // 60} мин)" if SELF_PING_URL else "ВЫКЛ (нет URL)"
     await message.answer(
         f"В сети ({now_str}). Модель: {GEMINI_MODEL}.\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
-        f"Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, общих правил: {len(global_rules)}.\n"
+        f"Склейка смс: {int(DEBOUNCE_SECONDS)} сек | Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, правил: {len(global_rules)}.\n"
         f"Авто-пинг: {ping_state} ({hours_sil} ч, {AUTO_PING_START_HOUR:02d}:00–{AUTO_PING_END_HOUR:02d}:00 МСК)\n"
         f"Keepalive: {keepalive_state}\n"
         f"ID Полины: {friend_status}\n"
@@ -1476,29 +1564,23 @@ async def handle_message(message: Message):
     sender_id = message.from_user.id
 
     if sender_id == GIRLFRIEND_ID:
-        girlfriend_turns_since_sticker = await _process_interlocutor_input(
+        _schedule_debounced_text(
             message,
             sender_id=sender_id,
             label="Ксюша",
             badge="💬",
             system_prompt=GIRLFRIEND_STYLE_PROMPT,
-            turns_since_sticker=girlfriend_turns_since_sticker,
-            sticker_cooldown=10,
-            prompt_text=message.text,
-            memory_label=message.text,
+            cooldown=10,
         )
 
     elif GIRLFRIEND_FRIEND_ID and sender_id == GIRLFRIEND_FRIEND_ID:
-        friend_turns_since_sticker = await _process_interlocutor_input(
+        _schedule_debounced_text(
             message,
             sender_id=sender_id,
             label="Полина",
             badge="👯‍♀️",
             system_prompt=FRIEND_STYLE_PROMPT,
-            turns_since_sticker=friend_turns_since_sticker,
-            sticker_cooldown=12,
-            prompt_text=message.text,
-            memory_label=message.text,
+            cooldown=12,
         )
 
     elif sender_id == OWNER_ID:
@@ -1681,6 +1763,9 @@ async def main() -> None:
     keepalive_task = asyncio.create_task(background_keepalive_loop())
 
     await stop_event.wait()
+    for t in list(pending_batch_tasks.values()):
+        if not t.done():
+            t.cancel()
     polling_task.cancel()
     sync_task.cancel()
     proactive_task.cancel()
