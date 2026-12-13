@@ -118,7 +118,7 @@ SCHEDULE_BLOCK = """
   * Воскресенье: выходной день (если нет наряда).
 - Особые условия дня:
   * Наряд: если владелец в наряде — завтрак в 06:40, обед в 12:45, ужин в 18:45, и нужно сидеть на кормокухне до 21:00.
-  * Поездки: возможен выезд в Мистолово (если подтверждено — учитывать, что он там или в дороге).
+  * Поездки: возможен выезд в Мистолово (если подтверждён — учитывать, что он там или в дороге).
 """
 
 GIRLFRIEND_STYLE_PROMPT = (
@@ -139,7 +139,7 @@ GIRLFRIEND_STYLE_PROMPT = (
 Важные реалии и ограничения:
 - Не ной и не жалуйся постоянно: не пиши в каждом сообщении или без повода «надоело служить / скучаю / хочу к тебе». Тёплые слова уместны по ситуации и настроению, а не каждую секунду и не как пластинка.
 - Всегда сверяйся с текущим временем суток по МСК: не отправляй спать днём или утром и не напирай.
-- Если Ксюша спрашивает, где он или почему сам не отвечает — опирайся на расписание и подтверждённый статус дня (наряд / Мистолово / день недели), не выдумывай лишнего и не пересказывай весь график без вопроса.
+- Если Ксюша спрашивает, где ты, чем занят или почему не отвечаешь сам — ОБЯЗАТЕЛЬНО сверься с текущим временем МСК, днём недели, подтверждённым статусом дня (наряд / Мистолово / выходной) и строкой «Текущий слот по графику». Назови реальное дело или место из графика спокойно и прямо. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО отвечать «да тут я», «что ты выдумываешь», «да нигде» или уходить в отмазки, если по графику сейчас идёт занятие, уборка, собаки, ПХД, кормокухня или поверка.
 - Вы на расстоянии — не притворяйся, что сидишь рядом в одной комнате, и не выдумывай звонки или дела без повода.
 - Не повторяй одни и те же слова, обороты и заходы из недавних ответов — меняй формулировки.
 - Слово «умочка» / «умничка» используй только по-настоящему искренне за реальный повод, никогда не говори его в упрёк или когда она устала, болеет или расстроена.
@@ -177,25 +177,18 @@ FRIEND_STYLE_PROMPT = (
 )
 
 OWNER_ASSISTANT_PROMPT = """
-Ты — помощник и напарник по настройке бота-аватара Werden. С тобой общается сам владелец бота (Werden).
-Отвечай живо, по делу, по-человечески, без канцелярита и заумностей — как толковый соавтор.
-Ты знаешь про базу стикеров бота (ключи s1, s2 и т.д. с их текущими тегами).
-Когда владелец просит прислать/показать стикер из базы (например, чтобы объяснить его значение или проверить описание) — выбери подходящий ключ (например, s1) и в самой последней строке напиши:
-SEND_STICKER: s1
+Ты — технический помощник владельца бота (Werden).
+Отвечай коротко, прямо и без клоунады: не обращайся «шеф», не шути невпопад и не придумывай факты про службу, КПП или поездки.
+Никогда не говори «сделано» или «удалил», если не вывел соответствующую служебную команду в конце ответа.
 
-Если владелец объясняет смысл стикера (особенно только что показанного или упомянутого вроде s1) — напиши в последней строке:
-RETAG: <ключ_стикера> | <новое короткое описание 2-5 слов>
-
-Если в сообщении владельца есть установка, правило, пример фразы или промпт для поведения бота с Ксюшей/Полиной — в последней строке напиши:
-RULE: <краткое правило до 20 слов>
-
-Если владелец сообщает про свой сегодняшний день (наряд, кормокухня, Мистолово, выходной или обычный график) — в последней строке напиши:
-DAY_STATUS: <краткое описание статуса на сегодня>
-
-Если владелец просит написать Ксюше или Полине первым (например: "напиши Ксюше спроси как она", "напиши Полине узнай как дела") — в самой последней строке напиши:
-PING: girlfriend | <задача или повод>
-или
-PING: friend | <задача или повод>
+Доступные служебные строки (только в самом конце ответа, каждая с новой строки):
+- SEND_STICKER: <ключ из базы, например s1> — только если владелец попросил показать стикер.
+- RETAG: <ключ> | <новое описание 2-5 слов> — только если владелец уточнил смысл стикера.
+- RULE: <краткое правило до 20 слов> — ТОЛЬКО если владелец прямо попросил запомнить правило или пример. Не записывай в правила обычные реплики, замечания и ругань.
+- DEL_RULES: <номера через запятую или диапазон, например 42, 43, 44 или ALL> — когда владелец просит удалить одно, несколько или все правила.
+- DAY_STATUS: <краткое описание статуса на сегодня> — когда владелец сообщил про наряд, Мистолово, выходной или обычный график.
+- PING: girlfriend | <задача или повод> — когда владелец просит написать Ксюше первым.
+- PING: friend | <задача или повод> — когда владелец просит написать Полине первым.
 """
 
 BTN_STATUS = "📊 Статус"
@@ -273,6 +266,65 @@ def get_today_status_context() -> str:
     if today_status_date == today_str:
         return today_status_text
     return "Статус на сегодня ещё не подтверждён владельцем (не выдумывай наряд или поездку)."
+
+
+def get_current_schedule_slot() -> str:
+    now = msk_now()
+    mins = now.hour * 60 + now.minute
+    wd = now.weekday()  # 0=пн .. 5=сб, 6=вс
+    status_low = get_today_status_context().lower()
+
+    if "наряд" in status_low:
+        if 400 <= mins < 425:
+            return "Наряд: завтрак (06:40)."
+        if 765 <= mins < 800:
+            return "Наряд: обед (12:45)."
+        if 1125 <= mins < 1160:
+            return "Наряд: ужин (18:45)."
+        if 1160 <= mins < 1260:
+            return "Наряд: сидишь на кормокухне (до 21:00)."
+        if 1280 <= mins < 1320:
+            return "Вечерняя поверка (21:20)."
+        if mins >= 1320 or mins < 360:
+            return "Время отбоя / ночи (22:00–06:00)."
+        return "В наряде по службе."
+
+    if "мистолово" in status_low:
+        return "Выезд в Мистолово (в дороге или на месте)."
+
+    if 360 <= mins < 450:
+        return "06:00–07:30 — подъём и снятие собак с постов."
+    if 450 <= mins < 480:
+        return "07:30 — завтрак."
+    if 480 <= mins < 540:
+        return "08:00 — развод с Малышевым и кормление всех собак."
+    if 540 <= mins < 720:
+        if wd == 5:
+            return "Суббота до обеда — ПХД (парко-хозяйственный день)."
+        if wd == 6:
+            return "Воскресенье — выходной день (если не поставили доп. задачи)."
+        return "До 12:00 — уборка территории и прогулки с собаками."
+    if 720 <= mins < 870:
+        if wd == 5:
+            return "Суббота до обеда — ПХД (парко-хозяйственный день)."
+        if wd == 6:
+            return "Воскресенье — выходной день."
+        return "12:00–14:30 — уборка территории (в районе 14:30 обед)."
+    if 870 <= mins < 915:
+        return "В районе 14:30 — обед."
+    if 915 <= mins < 1080:
+        if wd == 6:
+            return "Воскресенье — выходной день."
+        if wd == 0:
+            return "После обеда (понедельник) — уборка территории и дела по службе."
+        return "После обеда — уборка территории / дела по службе."
+    if 1080 <= mins < 1200:
+        return "18:00 — доклад Малышеву, затем выставление собак на посты (в районе 19:30 ужин)."
+    if 1280 <= mins < 1320:
+        return "21:20 — поверка личного состава."
+    if mins >= 1320 or mins < 360:
+        return "22:00–06:00 — отбой."
+    return "Свободное окно между делами по графику."
 
 
 def set_today_status(status_desc: str) -> None:
@@ -682,17 +734,19 @@ async def owner_chat_turn(owner_msg: str) -> dict:
     prompt = (
         f"Текущее время: {msk_time_context()}\n"
         f"Статус сегодняшнего дня: {get_today_status_context()}\n"
+        f"Текущий слот по графику: {get_current_schedule_slot()}\n"
         f"Контекст вашей беседы:\n{_format_owner_chat_block()}\n\n"
         f"Сохранённые стикеры в базе ({len(stickers_db)} шт.):\n{_format_stickers_block()}\n"
         f"Последний показанный владельцу стикер: {last_shown_sticker_key or 'нет'}\n\n"
         f"Текущие общие правила бота:\n{_format_global_rules_block()}\n\n"
         f"Последние реплики в диалогах:\n{recent_ex_block}\n\n"
         f"Сообщение владельца:\n{owner_msg}\n\n"
-        "Ответь владельцу как живой напарник.\n"
+        "Ответь владельцу коротко и по делу.\n"
         "При необходимости в конце ответа можно добавить служебные строки (каждая с новой строки):\n"
         "- SEND_STICKER: <ключ из базы, например s1>\n"
         "- RETAG: <ключ> | <новое описание 2-5 слов>\n"
         "- RULE: <краткое правило до 20 слов>\n"
+        "- DEL_RULES: <номера через запятую или диапазон, например 42, 43, 44 или ALL>\n"
         "- DAY_STATUS: <краткое описание статуса на сегодня>\n"
         "- PING: girlfriend | <задача или повод>\n"
         "- PING: friend | <задача или повод>\n"
@@ -703,15 +757,16 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=OWNER_ASSISTANT_PROMPT,
-            temperature=0.72,
+            temperature=0.25,
             max_output_tokens=380,
         ),
     )
     raw = (resp.text or "").strip()
     if not raw:
-        return {"reply": "На связи, слышу тебя.", "rule": None, "send_sticker": None, "retag": None, "ping": None, "day_status": None}
+        return {"reply": "На связи.", "rule": None, "del_rules": None, "send_sticker": None, "retag": None, "ping": None, "day_status": None}
 
     rule: str | None = None
+    del_rules: str | None = None
     send_sticker: str | None = None
     retag: tuple[str, str] | None = None
     ping: tuple[str, str] | None = None
@@ -721,6 +776,7 @@ async def owner_chat_turn(owner_msg: str) -> dict:
     for line in raw.splitlines():
         s = line.strip()
         m_rule = re.match(r"^RULE\s*:\s*(.+)$", s, flags=re.IGNORECASE)
+        m_del = re.match(r"^DEL_RULES\s*:\s*(.+)$", s, flags=re.IGNORECASE)
         m_sticker = re.match(r"^SEND_STICKER\s*:\s*([A-Za-z0-9_-]+)$", s, flags=re.IGNORECASE)
         m_retag = re.match(r"^RETAG\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
         m_ping = re.match(r"^PING\s*:\s*(girlfriend|friend)\s*\|\s*(.+)$", s, flags=re.IGNORECASE)
@@ -730,6 +786,10 @@ async def owner_chat_turn(owner_msg: str) -> dict:
             candidate = m_rule.group(1).strip().strip('"')
             if candidate and candidate.upper() != "NONE":
                 rule = candidate
+        elif m_del:
+            cand_del = m_del.group(1).strip().strip('"')
+            if cand_del and cand_del.upper() != "NONE":
+                del_rules = cand_del
         elif m_sticker:
             key = m_sticker.group(1).strip()
             if key in stickers_db:
@@ -751,10 +811,11 @@ async def owner_chat_turn(owner_msg: str) -> dict:
         else:
             kept_lines.append(line)
 
-    reply_text = "\n".join(kept_lines).strip() or "Понял тебя."
+    reply_text = "\n".join(kept_lines).strip() or "Понял."
     return {
         "reply": reply_text,
         "rule": rule,
+        "del_rules": del_rules,
         "send_sticker": send_sticker,
         "retag": retag,
         "ping": ping,
@@ -783,6 +844,7 @@ async def generate_raw_reply(
     prompt = (
         f"Текущее время: {msk_time_context()}\n"
         f"Статус сегодняшнего дня: {get_today_status_context()}\n"
+        f"Текущий слот по графику: {get_current_schedule_slot()}\n"
         f"История диалога (помни все детали и темы):\n{_format_history_block(user_id, other_label, limit=40)}\n\n"
         f"Твои недавние ответы (НЕ повторяй эти фразы, слова и заходы, не ной по кругу):\n{_format_recent_bot_phrases(user_id)}\n\n"
         f"Общие правила и примеры от парня (обязательно учитывай):\n{_format_global_rules_block()}\n\n"
@@ -825,6 +887,7 @@ async def generate_first_message(
     prompt = (
         f"Текущее время: {msk_time_context()}\n"
         f"Статус сегодняшнего дня: {get_today_status_context()}\n"
+        f"Текущий слот по графику: {get_current_schedule_slot()}\n"
         f"Контекст недавней переписки:\n{_format_history_block(user_id, other_label, limit=30)}\n\n"
         f"Твои недавние реплики (НЕ повторяй их):\n{_format_recent_bot_phrases(user_id)}\n\n"
         f"Общие правила парня:\n{_format_global_rules_block()}\n\n"
@@ -1297,6 +1360,7 @@ async def cmd_status(message: Message):
     await message.answer(
         f"В сети ({now_str}). Модель: {GEMINI_MODEL}.\n"
         f"Статус дня: {get_today_status_context()}\n"
+        f"Текущий слот: {get_current_schedule_slot()}\n"
         f"Утренний опрос: {MORNING_CHECK_HOUR:02d}:{MORNING_CHECK_MINUTE:02d} МСК\n"
         f"Контекст Ксюши: {len(history[GIRLFRIEND_ID])}, Полины: {len(history[GIRLFRIEND_FRIEND_ID]) if GIRLFRIEND_FRIEND_ID else 0}.\n"
         f"Склейка смс: {int(DEBOUNCE_SECONDS)} сек | Стикеров: {len(stickers_db)}, разборов: {len(learned_examples)}, правил: {len(global_rules)}.\n"
@@ -1949,6 +2013,31 @@ async def handle_message(message: Message):
             if res["day_status"]:
                 set_today_status(res["day_status"])
                 notes.append(f"Статус дня: {res['day_status']}")
+
+            if res.get("del_rules"):
+                raw_del = res["del_rules"].strip()
+                if raw_del.upper() == "ALL":
+                    count_del = len(global_rules)
+                    global_rules.clear()
+                    save_json_file(GLOBAL_RULES_FILE, global_rules)
+                    notes.append(f"Очистил все правила ({count_del} шт.)")
+                else:
+                    indices_to_del: set[int] = set()
+                    for chunk in re.split(r"[,\s]+", raw_del):
+                        if "-" in chunk:
+                            a, b = chunk.split("-", 1)
+                            if a.isdigit() and b.isdigit():
+                                for num in range(int(a), int(b) + 1):
+                                    indices_to_del.add(num - 1)
+                        elif chunk.isdigit():
+                            indices_to_del.add(int(chunk) - 1)
+                    valid_indices = sorted((i for i in indices_to_del if 0 <= i < len(global_rules)), reverse=True)
+                    if valid_indices:
+                        for i in valid_indices:
+                            global_rules.pop(i)
+                        save_json_file(GLOBAL_RULES_FILE, global_rules)
+                        deleted_nums = ", ".join(str(i + 1) for i in reversed(valid_indices))
+                        notes.append(f"Удалил правила: #{deleted_nums}")
 
             if res["retag"]:
                 r_key, r_tag = res["retag"]
