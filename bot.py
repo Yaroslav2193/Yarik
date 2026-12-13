@@ -646,6 +646,9 @@ async def _send_history_and_media_to_owner(target_id: int, label: str) -> None:
                 await bot.send_photo(chat_id=OWNER_ID, photo=f_id, caption=cap)
             elif m_type == "video":
                 await bot.send_video(chat_id=OWNER_ID, video=f_id, caption=cap)
+            elif m_type == "video_note":
+                await bot.send_video_note(chat_id=OWNER_ID, video_note=f_id)
+                await bot.send_message(chat_id=OWNER_ID, text=f"⭕ {cap}")
             elif m_type == "voice":
                 await bot.send_voice(chat_id=OWNER_ID, voice=f_id, caption=cap)
             elif m_type == "document":
@@ -675,6 +678,9 @@ async def _forward_media_to_owner(message: Message, ex_id: int, label: str, capt
             await message.send_photo(chat_id=OWNER_ID, photo=message.photo[-1].file_id, caption=fwd_caption)
         elif message.video:
             await message.send_video(chat_id=OWNER_ID, video=message.video.file_id, caption=fwd_caption)
+        elif message.video_note:
+            await message.send_video_note(chat_id=OWNER_ID, video_note=message.video_note.file_id)
+            await bot.send_message(chat_id=OWNER_ID, text=f"⭕ {fwd_caption}")
         elif message.voice:
             await message.send_voice(chat_id=OWNER_ID, voice=message.voice.file_id, caption=fwd_caption)
         elif message.document:
@@ -1567,7 +1573,7 @@ async def cmd_confirm_bot_update(message: Message):
         )
 
 
-@dp.message(F.photo | F.voice | F.video | F.document)
+@dp.message(F.photo | F.voice | F.video | F.video_note | F.document)
 async def handle_media_message(message: Message):
     global girlfriend_turns_since_sticker, friend_turns_since_sticker, exchange_counter
     sender_id = message.from_user.id
@@ -1618,6 +1624,13 @@ async def handle_media_message(message: Message):
                     f"Не удалось отправить фото {target_name}.",
                     reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
                 )
+            return
+
+        if message.video_note:
+            await message.answer(
+                "Кружочек принял, но напрямую пересылать его от лица бота не настроен — если нужно в чат, зайди в диалог через кнопку.",
+                reply_markup=get_owner_keyboard(chat_mode=bool(active_impersonate_target)),
+            )
             return
 
         await message.answer(
@@ -1736,6 +1749,49 @@ async def handle_media_message(message: Message):
                 media_mime=mime,
                 forward_media=True,
                 caption_extra=caption,
+            )
+
+    elif message.video_note:
+        vnote = message.video_note
+        media_meta = {"type": "video_note", "file_id": vnote.file_id}
+        raw_bytes, err = await _download_telegram_file(vnote.file_id)
+        dur_str = f" {vnote.duration}с" if vnote.duration else ""
+        mem_desc = f"[Кружочек{dur_str}]"
+        if err or raw_bytes is None:
+            prompt_desc = (
+                f"Прислала видеосообщение (кружочек{dur_str}), но не удалось скачать видео для просмотра. Ответь по-свойски."
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                media_meta=media_meta,
+                forward_media=True,
+            )
+        else:
+            prompt_desc = (
+                f"Прислала видеосообщение (кружочек{dur_str}). Посмотри и отреагируй на то, что она говорит или показывает."
+            )
+            updated_turns = await _process_interlocutor_input(
+                message,
+                sender_id=sender_id,
+                label=label,
+                badge=badge,
+                system_prompt=sys_prompt,
+                turns_since_sticker=turns_now,
+                sticker_cooldown=cooldown,
+                prompt_text=prompt_desc,
+                memory_label=mem_desc,
+                media_meta=media_meta,
+                media_bytes=raw_bytes,
+                media_mime="video/mp4",
+                forward_media=True,
             )
 
     elif message.voice:
